@@ -1,6 +1,7 @@
 use core::{mem::MaybeUninit, time::Duration};
 use std::{
     boxed::Box,
+    ffi_future::TaskContinuationMode,
     local_lock_read_w_info, local_lock_write_w_info,
     sync::{
         arc::Arc,
@@ -15,7 +16,6 @@ use crate::{
     arch::cpu_locals::{ArchCpuLocals, init_dummy_cpu_local},
     clocks::AcceptedScheduledEvent,
     memory::addresses::*,
-    task_runner::TaskContinuationMode,
 };
 
 use crate::{acpi::platform_info::PlatformInfo, proc::ProcessData, task_runner::AsyncTaskData};
@@ -56,6 +56,7 @@ pub struct CpuLocals {
 }
 
 pub fn init(platform_info: &PlatformInfo) {
+    std::ffi_future::set_get_continuation_mode(get_continuation_mode);
     let num_cpus = platform_info.max_apic_id as usize + 1;
     #[allow(clippy::slow_vector_initialization)] //it's non const ffs
     let mut vec = Vec::with_capacity(num_cpus);
@@ -81,6 +82,7 @@ pub fn init(platform_info: &PlatformInfo) {
 }
 
 pub fn init_dummy_cpu_locals() {
+    std::ffi_future::set_get_continuation_mode(get_continuation_mode);
     #[allow(clippy::slow_vector_initialization)] //it's non const ffs
     let mut vec = Vec::with_capacity(1);
     vec.resize(1, VirtAddr(0));
@@ -134,6 +136,7 @@ impl CpuLocals {
 
             async_task_data: AsyncTaskData::new(),
             current_async_task_id: None,
+            async_task_continue_mode: TaskContinuationMode::Continue,
 
             apic_id,
             processor_id,
@@ -195,6 +198,10 @@ impl CpuLocals {
             &mut mut_ref.lock_info
         }
     }
+}
+
+fn get_continuation_mode() -> TaskContinuationMode {
+    CpuLocals::get().async_task_continue_mode
 }
 
 //FS register contains thread local storage of a process

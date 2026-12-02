@@ -258,23 +258,32 @@ impl VfsAdapterTrait for InputVfsAdapter {
         _offset: u64,
         mut size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
+    ) -> ((Inode, u64), Option<KernelError>) {
         if inode & PREFIX_MASK == STRUCTURE_FOLDER_PREFIX {
-            return kerror!(InvalidArgument);
+            return ((Inode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
         }
 
         if size == 0 {
-            return Ok((self.internal_stat(inode)?, 0));
+            let internal_stat = match self.internal_stat(inode) {
+                Ok(stat) => stat,
+                Err(e) => return ((Inode::empty(), 0), Some(e)),
+            };
+            return ((internal_stat, 0), None);
         }
         if buffer.len() != size.div_ceil(4096) as usize {
-            return kerror!(InvalidArgument);
+            return ((Inode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
         }
 
-        let buffer_id = get_buffer_id(&*f_handle_extra_data)?;
+        let Ok(buffer_id) = get_buffer_id(&*f_handle_extra_data) else {
+            return ((Inode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
+        };
 
-        let buffer_type = super::INPUT_EVENT_MANAGER
+        let Ok(buffer_type) = super::INPUT_EVENT_MANAGER
             .get_buffer_type(buffer_id)
-            .ok_or(kerror_unwrapped!(InvalidArgument))?;
+            .ok_or(kerror_unwrapped!(InvalidArgument))
+        else {
+            return ((Inode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
+        };
         //super::INPUT_EVENT_MANAGER.add_event(buffer_type.0, buffer_type.1, event);;
 
         let mut buffer_offset = 0;
@@ -312,7 +321,11 @@ impl VfsAdapterTrait for InputVfsAdapter {
             buffer_index += 1;
         }
 
-        Ok((self.internal_stat(inode)?, size))
+        let Ok(internal_stat) = self.internal_stat(inode) else {
+            return ((Inode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
+        };
+
+        ((internal_stat, size), None)
     }
 
     async fn stat(&self, inode: crate::vfs::InodeIndex, _parent_inode: crate::vfs::InodeIndex) -> Result<Inode, KernelError> {

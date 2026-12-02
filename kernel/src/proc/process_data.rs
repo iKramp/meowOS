@@ -13,12 +13,17 @@ use std::{
 use crate::{
     interrupts::InterruptProcessorState,
     memory::addresses::PhysAddr,
-    proc::{ProcNamespaces, signal::SignalState, syscall::SyscallCpuState},
+    proc::{
+        ProcNamespaces, SCHEDULER,
+        signal::{SignalData, SignalState},
+        syscall::SyscallCpuState,
+    },
+    task_runner,
 };
 
 use super::Pid;
 
-type ProcExitHook = Box<dyn FnOnce(u64) + Send>;
+type ProcExitHook = Box<dyn FnOnce(u64, &ProcessData) + Send>;
 
 ///Describes the process metadata like memory mapping, open files, etc.
 pub struct ProcessData {
@@ -57,6 +62,7 @@ pub struct ProcessDataMutable {
     namespaces: ProcNamespaces,
     //maybe a namespace with signal handlers, configuration,...
     signal_state: SignalState,
+    async_tasks: Vec<u64>, //ids of async tasks that belong to this process
 }
 
 impl ProcessDataMutable {
@@ -74,6 +80,26 @@ impl ProcessDataMutable {
 
     pub(super) fn get_signal_state_mut(&mut self) -> &mut SignalState {
         &mut self.signal_state
+    }
+
+    pub fn add_async_task(&mut self, task_id: u64) {
+        self.async_tasks.push(task_id);
+    }
+
+    pub fn remove_async_task(&mut self, task_id: u64) {
+        if let Some(pos) = self.async_tasks.iter().position(|&id| id == task_id) {
+            self.async_tasks.remove(pos);
+        }
+    }
+
+    pub fn get_async_tasks(&self) -> &[u64] {
+        &self.async_tasks
+    }
+
+    fn stop_all_async_tasks(&self, killed: bool) {
+        for &task_id in self.async_tasks.iter() {
+            task_runner::interrupt_task(task_id, killed);
+        }
     }
 }
 
@@ -119,6 +145,7 @@ impl ProcessData {
                 cpu_state,
                 namespaces,
                 signal_state: SignalState::new(),
+                async_tasks: Vec::new(),
             }),
             exit_hooks: NoIntSpinlock::new(Vec::new()),
             proc_start_time: Instant::now(),
@@ -138,8 +165,10 @@ impl ProcessData {
         );
         let mut hooks = lock_w_info!(self.exit_hooks);
         for hook in hooks.drain(..) {
-            hook(exit_code);
+            hook(exit_code, self);
         }
+        let mutable = lock_w_info!(self.internal);
+        mutable.stop_all_async_tasks(true);
         self.killed.store(true, core::sync::atomic::Ordering::Release);
     }
 
@@ -147,7 +176,7 @@ impl ProcessData {
         self.killed.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn add_exit_hook(&self, hook: Box<dyn FnOnce(u64) + Send>) {
+    pub fn add_exit_hook(&self, hook: Box<dyn FnOnce(u64, &ProcessData) + Send>) {
         let mut hooks = lock_w_info!(self.exit_hooks);
         hooks.push(hook);
     }
@@ -230,5 +259,20 @@ impl ProcessData {
 
     pub fn get_cpu_time_kernelspace(&self) -> UsDuration {
         self.cpu_time_kernelspace.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn send_signal(&self, signal: SignalData) {
+        let mut internal = lock_w_info!(self.internal);
+        let signal_state = &mut internal.signal_state;
+        signal_state.send_signal(signal, self.pid);
+
+        internal.stop_all_async_tasks(false);
+
+        //this handles only the special case of no tasks for process, only a pure sleep
+        //Otherwise, the completion of the task will wake the process
+        if internal.get_async_tasks().len() == 0 {
+            drop(internal);
+            unsafe { lock_w_info!(SCHEDULER).assume_init_mut().wake_proc(self.pid) };
+        }
     }
 }

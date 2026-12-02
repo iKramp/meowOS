@@ -4,7 +4,7 @@
 use std::{
     alloc::{boxed::Box, string::ToString, vec::Vec},
     error::KernelError,
-    kerror,
+    kerror, kerror_unwrapped,
     sync::{arc::Arc, once_lock::OnceLock},
     vec,
 };
@@ -247,8 +247,8 @@ impl VfsAdapterTrait for StaticFsAdapter {
         _offset: u64,
         _size: u64,
         _buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((Inode, u64), Option<KernelError>) {
+        return ((Inode::empty(), 0), Some(kerror_unwrapped!(UnsupportedOperation)));
     }
 
     async fn stat(&self, inode: crate::vfs::InodeIndex, _parent: InodeIndex) -> Result<Inode, KernelError> {

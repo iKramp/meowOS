@@ -1,4 +1,4 @@
-use std::boxed::Box;
+use std::{boxed::Box, error::KernelError};
 
 use crate::drivers::filesystem::rfs2::{
     BlockPtr, InodeIndex, Rfs2,
@@ -14,30 +14,32 @@ enum RemoveResult {
 
 impl BTreeNode {
     #[heap_future::heap_future]
-    pub async fn remove_key_root<'a>(inode_index: InodeIndex, rfs: &'a Rfs2) -> Option<BlockPtr> {
+    pub async fn remove_key_root<'a>(inode_index: InodeIndex, rfs: &'a Rfs2) -> (Option<BlockPtr>, Option<KernelError>) {
+        let mut error = None;
         let mut superblock = rfs.get_superblock().await;
         if superblock.inode_tree_root_ptr == 0 {
             panic!("illegal root pointer");
         }
-        let mut root_block = rfs.get_disk_block(superblock.inode_tree_root_ptr).await;
+        let (mut root_block, err) = rfs.get_disk_block(superblock.inode_tree_root_ptr).await;
+        handle_error!(err, error, None);
         let root_node = root_block.get_as_mut::<BTreeNode>();
-        let result = Box::pin(root_node.remove_key(inode_index, rfs)).await;
+        let (result, err) = Box::pin(root_node.remove_key(inode_index, rfs)).await;
+        handle_error!(err, error, None);
         let Some((block, rmv_res)) = result else {
-            root_block.forget_mem_binding();
-            return None;
+            return (None, error);
         };
         if root_node.key_indexes[0] == 0 {
             let prev_root_ptr = superblock.inode_tree_root_ptr;
             superblock.inode_tree_root_ptr = root_node.children[0];
-            rfs.update_superblock(superblock).await;
-            rfs.release_block(prev_root_ptr).await;
-            root_block.forget_mem_binding();
+            let err = rfs.update_superblock(superblock).await;
+            handle_error!(ro, err, error, None);
+            let err = rfs.release_block(prev_root_ptr).await;
+            handle_error!(ro, err, error, None);
         } else if rmv_res == RemoveResult::Updated || rmv_res == RemoveResult::TooShort {
-            root_block.write_and_dealloc(rfs).await;
-        } else {
-            root_block.forget_mem_binding();
+            let err = root_block.write_and_dealloc(rfs).await;
+            handle_error!(ro, err, error, None);
         }
-        Some(block)
+        (Some(block), error)
     }
 
     fn remove_leaf_non_empty(&mut self, index: InodeIndex) -> Option<(BlockPtr, RemoveResult)> {
@@ -64,14 +66,15 @@ impl BTreeNode {
     }
 
     #[heap_future::heap_future]
-    async fn remove_key(&mut self, index: InodeIndex, rfs: &Rfs2) -> Option<(BlockPtr, RemoveResult)> {
+    async fn remove_key(&mut self, index: InodeIndex, rfs: &Rfs2) -> (Option<(BlockPtr, RemoveResult)>, Option<KernelError>) {
+        let mut error = None;
         let state = self.get_state();
 
         if state.0 == FillState::Empty {
-            return None;
+            return (None, None);
         }
         if state.1 == LevelState::Leaf {
-            return self.remove_leaf_non_empty(index);
+            return (self.remove_leaf_non_empty(index), None);
         }
 
         for i in 0..BTREE_KEY_CNT {
@@ -83,9 +86,11 @@ impl BTreeNode {
                 }
 
                 let child = self.children[i];
-                let mut child_block = rfs.get_disk_block(child).await;
+                let (mut child_block, err) = rfs.get_disk_block(child).await;
+                handle_error!(err, error, None);
                 let child_node = child_block.get_as_mut::<BTreeNode>();
-                let child_result = child_node.take_largest_key(rfs).await;
+                let (child_result, err) = child_node.take_largest_key(rfs).await;
+                handle_error!(err, error, None);
                 let Some((key, remove_result)) = child_result else {
                     panic!("child is not empty but could not take largest key");
                 };
@@ -94,83 +99,96 @@ impl BTreeNode {
                 self.key_ptrs[BTREE_KEY_CNT - 1] = key.ptr;
 
                 if remove_result == RemoveResult::TooShort {
-                    let handling_result = self.handle_short_child(child_node, i, rfs).await;
+                    let (handling_result, err) = self.handle_short_child(child_node, i, rfs).await;
+                    handle_error!(err, error, None);
                     if handling_result == RemoveResult::TooShort {
-                        child_block.write_and_dealloc(rfs).await;
-                        return Some((block, RemoveResult::TooShort));
+                        let err = child_block.write_and_dealloc(rfs).await;
+                        handle_error!(ro, err, error, None);
+                        return (Some((block, RemoveResult::TooShort)), error);
                     }
                 } else if remove_result == RemoveResult::Updated {
-                    child_block.write_and_dealloc(rfs).await;
-                } else {
-                    child_block.forget_mem_binding();
+                    let err = child_block.write_and_dealloc(rfs).await;
+                    handle_error!(ro, err, error, None);
                 }
-                return Some((block, RemoveResult::Updated));
+                return (Some((block, RemoveResult::Updated)), error);
             } else if self.key_indexes[i] > index {
                 let child_index = i;
-                let mut child_block = rfs.get_disk_block(self.children[child_index]).await;
+                let (mut child_block, err) = rfs.get_disk_block(self.children[child_index]).await;
+                handle_error!(err, error, None);
                 let child_node = child_block.get_as_mut::<BTreeNode>();
-                let result: Option<(BlockPtr, RemoveResult)> = child_node.remove_key(index, rfs).await;
+                let (result, err) = child_node.remove_key(index, rfs).await;
+                handle_error!(err, error, None);
                 let Some((block, remove_result)) = result else {
-                    child_block.forget_mem_binding();
-                    return None;
+                    return (None, error);
                 };
 
                 if remove_result == RemoveResult::TooShort {
-                    let child_result = self.handle_short_child(child_node, child_index, rfs).await;
-                    child_block.write_and_dealloc(rfs).await;
+                    let (child_result, err) = self.handle_short_child(child_node, child_index, rfs).await;
+                    handle_error!(err, error, None);
+                    let err = child_block.write_and_dealloc(rfs).await;
+                    handle_error!(ro, err, error, None);
 
-                    return Some((block, child_result));
+                    return (Some((block, child_result)), error);
                 } else if remove_result == RemoveResult::Updated {
-                    child_block.write_and_dealloc(rfs).await;
-                } else {
-                    child_block.forget_mem_binding();
+                    let err = child_block.write_and_dealloc(rfs).await;
+                    handle_error!(ro, err, error, None);
                 }
-                return Some((block, RemoveResult::Nothing));
+                return (Some((block, RemoveResult::Nothing)), error);
             } else if self.key_indexes[i] == 0 {
                 break;
             }
         }
-        None
+        (None, error)
     }
 
     //return Self remove result
     #[heap_future::heap_future]
-    async fn handle_short_child(&mut self, child: &mut Self, child_index: usize, rfs: &Rfs2) -> RemoveResult {
+    async fn handle_short_child(
+        &mut self,
+        child: &mut Self,
+        child_index: usize,
+        rfs: &Rfs2,
+    ) -> (RemoveResult, Option<KernelError>) {
+        let mut error = None;
         if child_index > 0 {
             //try rotate and merge with left
             let left_child_ptr = self.children[child_index - 1];
-            let mut left_child_block = rfs.get_disk_block(left_child_ptr).await;
+            let (mut left_child_block, err) = rfs.get_disk_block(left_child_ptr).await;
+            handle_error!(err, error, RemoveResult::Nothing);
             let left_child = left_child_block.get_as_mut::<BTreeNode>();
             if Self::try_rotate_right(self, child_index - 1, left_child, child) {
-                left_child_block.write_and_dealloc(rfs).await;
-                return RemoveResult::Updated;
+                let err = left_child_block.write_and_dealloc(rfs).await;
+                handle_error!(ro, err, error, RemoveResult::Nothing);
+                return (RemoveResult::Updated, error);
             }
             if Self::try_merge_ltr(self, child_index - 1, left_child, child) {
-                rfs.release_block(left_child_ptr).await;
-                left_child_block.forget_mem_binding();
+                let err = rfs.release_block(left_child_ptr).await;
+                handle_error!(ro, err, error, RemoveResult::Nothing);
                 if self.get_state().0 == FillState::TooShort {
-                    return RemoveResult::TooShort;
+                    return (RemoveResult::TooShort, error);
                 } else {
-                    return RemoveResult::Updated;
+                    return (RemoveResult::Updated, error);
                 }
             }
             panic!("left child exists but could neither rotate nor merge");
         }
 
         let right_child_ptr = self.children[child_index + 1];
-        let mut right_child_block = rfs.get_disk_block(right_child_ptr).await;
+        let (mut right_child_block, err) = rfs.get_disk_block(right_child_ptr).await;
+        handle_error!(err, error, RemoveResult::Nothing);
         let right_child = right_child_block.get_as_mut::<BTreeNode>();
         if Self::try_rotate_left(self, child_index, child, right_child) {
-            right_child_block.write_and_dealloc(rfs).await;
-            return RemoveResult::Updated;
+            let err = right_child_block.write_and_dealloc(rfs).await;
+            handle_error!(ro, err, error, RemoveResult::Nothing);
+            return (RemoveResult::Updated, error);
         }
         if Self::try_merge_rtl(self, child_index, child, right_child) {
-            rfs.release_block(right_child_ptr).await;
-            right_child_block.forget_mem_binding();
+            let err = rfs.release_block(right_child_ptr).await;
+            handle_error!(ro, err, error, RemoveResult::Nothing);
             if self.get_state().0 == FillState::TooShort {
-                return RemoveResult::TooShort;
+                return (RemoveResult::TooShort, error);
             } else {
-                return RemoveResult::Updated;
+                return (RemoveResult::Updated, error);
             }
         }
 
@@ -179,30 +197,30 @@ impl BTreeNode {
 
     //returns None if it's empty
     #[heap_future::heap_future]
-    async fn take_largest_key(&mut self, rfs: &Rfs2) -> Option<(Key, RemoveResult)> {
+    async fn take_largest_key(&mut self, rfs: &Rfs2) -> (Option<(Key, RemoveResult)>, Option<KernelError>) {
         let state = self.get_state();
 
         if state.0 == FillState::Empty {
-            return None;
+            return (None, None);
         }
 
         if state.1 == LevelState::Leaf {
-            self.take_leaf_key(state.0 == FillState::LowerLimit, true)
+            (self.take_leaf_key(state.0 == FillState::LowerLimit, true), None)
         } else {
             self.take_non_leaf_key(true, rfs).await
         }
     }
 
     #[heap_future::heap_future]
-    async fn take_smallest_key(&mut self, rfs: &Rfs2) -> Option<(Key, RemoveResult)> {
+    async fn take_smallest_key(&mut self, rfs: &Rfs2) -> (Option<(Key, RemoveResult)>, Option<KernelError>) {
         let state = self.get_state();
 
         if state.0 == FillState::Empty {
-            return None;
+            return (None, None);
         }
 
         if state.1 == LevelState::Leaf {
-            self.take_leaf_key(state.0 == FillState::LowerLimit, false)
+            (self.take_leaf_key(state.0 == FillState::LowerLimit, false), None)
         } else {
             self.take_non_leaf_key(false, rfs).await
         }
@@ -240,36 +258,40 @@ impl BTreeNode {
     }
 
     #[heap_future::heap_future]
-    async fn take_non_leaf_key(&mut self, largest: bool, rfs: &Rfs2) -> Option<(Key, RemoveResult)> {
+    async fn take_non_leaf_key(&mut self, largest: bool, rfs: &Rfs2) -> (Option<(Key, RemoveResult)>, Option<KernelError>) {
+        let mut error = None;
         let key_index = if largest {
             self.key_indexes.iter().position(|k| *k == 0).unwrap_or(BTREE_KEY_CNT) - 1
         } else {
             0
         };
         let child_index = if largest { key_index + 1 } else { key_index };
-        let mut child_block = rfs.get_disk_block(self.children[child_index]).await;
+        let (mut child_block, err) = rfs.get_disk_block(self.children[child_index]).await;
+        handle_error!(err, error, None);
         let child_node = child_block.get_as_mut::<BTreeNode>();
 
-        let result = if largest {
+        let (result, err) = if largest {
             Box::pin(child_node.take_largest_key(rfs)).await
         } else {
             Box::pin(child_node.take_smallest_key(rfs)).await
         };
+        handle_error!(err, error, None);
 
         let Some((key, remove_result)) = result else {
             panic!("child is not empty but could not take largest key");
         };
         if remove_result == RemoveResult::TooShort {
-            let child_result = self.handle_short_child(child_node, child_index, rfs).await;
-            child_block.write_and_dealloc(rfs).await;
+            let (child_result, err) = self.handle_short_child(child_node, child_index, rfs).await;
+            handle_error!(err, error, None);
+            let err = child_block.write_and_dealloc(rfs).await;
+            handle_error!(ro, err, error, None);
 
-            return Some((key, child_result));
+            return (Some((key, child_result)), error);
         } else if remove_result == RemoveResult::Updated {
-            child_block.write_and_dealloc(rfs).await;
-        } else {
-            child_block.forget_mem_binding();
+            let err = child_block.write_and_dealloc(rfs).await;
+            handle_error!(ro, err, error, None);
         }
-        Some((key, RemoveResult::Nothing))
+        (Some((key, RemoveResult::Nothing)), error)
     }
 
     fn try_merge_rtl(parent: &mut Self, key_index: usize, left: &mut Self, right: &mut Self) -> bool {

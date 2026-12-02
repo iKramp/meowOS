@@ -1,5 +1,5 @@
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ops::{Deref, DerefMut},
     pin::Pin,
     sync::atomic::{AtomicU16, Ordering::*},
@@ -7,7 +7,11 @@ use core::{
 };
 
 use super::no_int_spinlock::NoIntSpinlock;
-use crate::lock_w_info;
+use crate::{
+    error::KernelError,
+    ffi_future::{self, TaskContinuationMode},
+    kerror, kerror_unwrapped, lock_w_info,
+};
 use alloc::boxed::Box;
 
 #[derive(Debug)]
@@ -30,18 +34,41 @@ pub struct AsyncRWlockGuard<'a, T: ?Sized + 'a, M> {
 unsafe impl<T: ?Sized, M> Send for AsyncRWlockGuard<'_, T, M> {}
 unsafe impl<T: ?Sized + Sync, M> Sync for AsyncRWlockGuard<'_, T, M> {}
 
+// Standard futures
 struct AsyncRWLockFuture<'a, T: ?Sized + 'a, M> {
     lock: &'a AsyncRWlock<T>,
     marker: core::marker::PhantomData<M>,
 }
 
+//for getting write lock: Sets highest bit to indicate writing is requested
+struct AsyncRWLockWriteWaitBeforeSetFuture<'a, T: ?Sized + 'a> {
+    lock: &'a AsyncRWlock<T>,
+}
+
+//for getting write lock: Waits for all readers to finish
 struct AsyncRWLockWriteWaitAfterSetFuture<'a, T: ?Sized + 'a> {
     upgrading: bool,
     lock: &'a AsyncRWlock<T>,
 }
 
-struct AsyncRWLockWriteWaitBeforeSetFuture<'a, T: ?Sized + 'a> {
+// Continuation-aware futures
+struct AsyncRWLockFutureReadContinue<'a, T: ?Sized + 'a> {
     lock: &'a AsyncRWlock<T>,
+    error: Cell<Option<KernelError>>,
+    continue_on_error: bool,
+}
+
+struct AsyncRWLockFutureWriteBeforeContinue<'a, T: ?Sized + 'a> {
+    lock: &'a AsyncRWlock<T>,
+    error: Cell<Option<KernelError>>,
+    continue_on_error: bool,
+}
+
+struct AsyncRWLockFutureWriteAfterContinue<'a, T: ?Sized + 'a> {
+    upgrading: bool,
+    lock: &'a AsyncRWlock<T>,
+    error: Cell<Option<KernelError>>,
+    continue_on_error: bool,
 }
 
 #[derive(Debug)]
@@ -62,7 +89,7 @@ impl<T> AsyncRWlock<T> {
 
 impl<T> AsyncRWlock<T> {
     #[allow(private_interfaces)] //caller doesn't need to know about Read
-    pub async fn lock_read(&self) -> AsyncRWlockGuard<'_, T, AsyncRWLockModeRead> {
+    pub async fn lock_read(&self) -> Result<AsyncRWlockGuard<'_, T, AsyncRWLockModeRead>, KernelError> {
         AsyncRWLockFuture {
             lock: self,
             marker: core::marker::PhantomData::<AsyncRWLockModeRead>,
@@ -71,13 +98,52 @@ impl<T> AsyncRWlock<T> {
     }
 
     #[allow(private_interfaces)] //caller doesn't need to know about Write
-    pub async fn lock_write(&self) -> AsyncRWlockGuard<'_, T, AsyncRWLockModeWrite> {
-        AsyncRWLockWriteWaitBeforeSetFuture { lock: self }.await;
+    pub async fn lock_write(&self) -> Result<AsyncRWlockGuard<'_, T, AsyncRWLockModeWrite>, KernelError> {
+        AsyncRWLockWriteWaitBeforeSetFuture { lock: self }.await?;
         AsyncRWLockWriteWaitAfterSetFuture {
             lock: self,
             upgrading: false,
         }
         .await
+    }
+
+    /// Always returns a read guard. May return an error in the tuple if the task was killed/interrupted.
+    #[allow(private_interfaces)]
+    pub async fn lock_read_continue_on_error(&self) -> (AsyncRWlockGuard<'_, T, AsyncRWLockModeRead>, Option<KernelError>) {
+        let (guard, err) = AsyncRWLockFutureReadContinue {
+            lock: self,
+            error: Cell::new(None),
+            continue_on_error: true,
+        }
+        .await;
+        match guard {
+            Some(g) => (g, err),
+            None => panic!("read lock future should always return a guard when continue_on_error is true"),
+        }
+    }
+
+    /// Always returns a write guard. May return an error in the tuple if the task was killed/interrupted.
+    #[allow(private_interfaces)]
+    pub async fn lock_write_continue_on_error(&self) -> (AsyncRWlockGuard<'_, T, AsyncRWLockModeWrite>, Option<KernelError>) {
+        let (guard, err) = AsyncRWLockFutureWriteBeforeContinue {
+            lock: self,
+            error: Cell::new(None),
+            continue_on_error: true,
+        }
+        .await;
+        match guard {
+            Some(g) => {
+                let (_, err2) = AsyncRWLockFutureWriteAfterContinue {
+                    lock: g.lock,
+                    upgrading: false,
+                    error: Cell::new(err), // Carry forward previous error if any
+                    continue_on_error: true,
+                }
+                .await;
+                (g, err2)
+            }
+            None => panic!("write lock future should always return a guard when continue_on_error is true"),
+        }
     }
 
     ///# Safety
@@ -88,10 +154,38 @@ impl<T> AsyncRWlock<T> {
 }
 
 impl<'a, T: 'a> AsyncRWlockGuard<'a, T, AsyncRWLockModeRead> {
-    pub async fn upgrade_to_write(self) -> AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite> {
+    pub async fn upgrade_to_write(self) -> Result<AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>, KernelError> {
         let lock = &self.lock;
-        AsyncRWLockWriteWaitBeforeSetFuture { lock }.await;
+        AsyncRWLockWriteWaitBeforeSetFuture { lock }.await?;
         AsyncRWLockWriteWaitAfterSetFuture { lock, upgrading: true }.await
+        //self is dropped here, releasing the read lock
+    }
+
+    /// Always returns a write guard. May return an error in the tuple if the task was killed/interrupted.
+    pub async fn upgrade_to_write_continue_on_error(
+        self,
+    ) -> (AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>, Option<KernelError>) {
+        let lock = &self.lock;
+        let (guard, err) = AsyncRWLockFutureWriteBeforeContinue {
+            lock,
+            error: Cell::new(None),
+            continue_on_error: true,
+        }
+        .await;
+        match guard {
+            Some(g) => {
+                let (_, err2) = AsyncRWLockFutureWriteAfterContinue {
+                    lock: g.lock,
+                    upgrading: true,
+                    error: Cell::new(err),
+                    continue_on_error: true,
+                }
+                .await;
+                // self is dropped here, releasing the read lock
+                (g, err2)
+            }
+            None => panic!("upgrade lock future should always return a guard when continue_on_error is true"),
+        }
     }
 }
 
@@ -109,10 +203,22 @@ impl<'a, T: 'a> AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite> {
     }
 }
 
+// --- Standard Future Implementations ---
+
 impl<'a, T: 'a> Future for AsyncRWLockFuture<'a, T, AsyncRWLockModeRead> {
-    type Output = AsyncRWlockGuard<'a, T, AsyncRWLockModeRead>;
+    type Output = Result<AsyncRWlockGuard<'a, T, AsyncRWLockModeRead>, KernelError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            return Poll::Ready(kerror!(ProcKilled));
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            return Poll::Ready(kerror!(Interrupted));
+        }
+
         let state = self.lock.state.load(Relaxed);
         if (state & 0x8000) != 0 {
             //write locked
@@ -120,10 +226,10 @@ impl<'a, T: 'a> Future for AsyncRWLockFuture<'a, T, AsyncRWLockModeRead> {
             return Poll::Pending;
         }
         if self.lock.state.compare_exchange(state, state + 1, Acquire, Relaxed).is_ok() {
-            Poll::Ready(AsyncRWlockGuard {
+            Poll::Ready(Ok(AsyncRWlockGuard {
                 lock: self.lock,
                 marker: core::marker::PhantomData,
-            })
+            }))
         } else {
             wait(self.lock, cx);
             Poll::Pending
@@ -132,9 +238,18 @@ impl<'a, T: 'a> Future for AsyncRWLockFuture<'a, T, AsyncRWLockModeRead> {
 }
 
 impl<'a, T: 'a> Future for AsyncRWLockWriteWaitBeforeSetFuture<'a, T> {
-    type Output = ();
+    type Output = Result<(), KernelError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            return Poll::Ready(kerror!(ProcKilled));
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            return Poll::Ready(kerror!(Interrupted));
+        }
         loop {
             let current = self.lock.state.load(Relaxed);
             if current & 0x8000 == 0x8000 {
@@ -146,27 +261,173 @@ impl<'a, T: 'a> Future for AsyncRWLockWriteWaitBeforeSetFuture<'a, T> {
             let new = current | 0x8000;
             let success = self.lock.state.compare_exchange(current, new, Acquire, Relaxed);
             if success.is_ok() {
-                return Poll::Ready(());
+                return Poll::Ready(Ok(()));
             }
         }
     }
 }
 
 //upgrading means a read guard must be released after this guard is returned and before it is used
+//
+//Highest bit was already set, now only waiting for all readers to finish
+//When aborting, clear highest bit
 impl<'a, T: 'a> Future for AsyncRWLockWriteWaitAfterSetFuture<'a, T> {
-    type Output = AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>;
+    type Output = Result<AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>, KernelError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            self.lock.state.fetch_and(0x7FFF, Release);
+            return Poll::Ready(kerror!(ProcKilled));
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            self.lock.state.fetch_and(0x7FFF, Release);
+            return Poll::Ready(kerror!(Interrupted));
+        }
+
         let target = if self.upgrading { 0x8001 } else { 0x8000 };
 
         if self.lock.state.load(Acquire) != target {
             wait(self.lock, cx);
             Poll::Pending
         } else {
-            Poll::Ready(AsyncRWlockGuard {
+            Poll::Ready(Ok(AsyncRWlockGuard {
                 lock: self.lock,
                 marker: core::marker::PhantomData,
-            })
+            }))
+        }
+    }
+}
+
+// --- Continuation-Aware Future Implementations ---
+
+impl<'a, T: 'a> Future for AsyncRWLockFutureReadContinue<'a, T> {
+    type Output = (Option<AsyncRWlockGuard<'a, T, AsyncRWLockModeRead>>, Option<KernelError>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.error.set(Some(kerror_unwrapped!(ProcKilled)));
+            } else {
+                return Poll::Ready((None, Some(kerror_unwrapped!(ProcKilled))));
+            }
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.error.set(Some(kerror_unwrapped!(Interrupted)));
+            } else {
+                return Poll::Ready((None, Some(kerror_unwrapped!(Interrupted))));
+            }
+        }
+
+        let state = self.lock.state.load(Relaxed);
+        if (state & 0x8000) != 0 {
+            wait(self.lock, cx);
+            return Poll::Pending;
+        }
+        if self.lock.state.compare_exchange(state, state + 1, Acquire, Relaxed).is_ok() {
+            Poll::Ready((
+                Some(AsyncRWlockGuard {
+                    lock: self.lock,
+                    marker: core::marker::PhantomData,
+                }),
+                self.error.take(),
+            ))
+        } else {
+            wait(self.lock, cx);
+            Poll::Pending
+        }
+    }
+}
+
+impl<'a, T: 'a> Future for AsyncRWLockFutureWriteBeforeContinue<'a, T> {
+    type Output = (Option<AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>>, Option<KernelError>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.error.set(Some(kerror_unwrapped!(ProcKilled)));
+            } else {
+                return Poll::Ready((None, Some(kerror_unwrapped!(ProcKilled))));
+            }
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.error.set(Some(kerror_unwrapped!(Interrupted)));
+            } else {
+                return Poll::Ready((None, Some(kerror_unwrapped!(Interrupted))));
+            }
+        }
+
+        loop {
+            let current = self.lock.state.load(Relaxed);
+            if current & 0x8000 == 0x8000 {
+                wait(self.lock, cx);
+                return Poll::Pending;
+            }
+
+            let new = current | 0x8000;
+            let success = self.lock.state.compare_exchange(current, new, Acquire, Relaxed);
+            if success.is_ok() {
+                return Poll::Ready((
+                    Some(AsyncRWlockGuard {
+                        lock: self.lock,
+                        marker: core::marker::PhantomData::<AsyncRWLockModeWrite>,
+                    }),
+                    self.error.take(),
+                ));
+            }
+        }
+    }
+}
+
+impl<'a, T: 'a> Future for AsyncRWLockFutureWriteAfterContinue<'a, T> {
+    type Output = (Option<AsyncRWlockGuard<'a, T, AsyncRWLockModeWrite>>, Option<KernelError>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let task_cont_mode = ffi_future::get_continuation_mode();
+        if task_cont_mode == TaskContinuationMode::ProcKilled {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.lock.state.fetch_and(0x7FFF, Release);
+                self.error.set(Some(kerror_unwrapped!(ProcKilled)));
+            } else {
+                self.lock.state.fetch_and(0x7FFF, Release);
+                return Poll::Ready((None, Some(kerror_unwrapped!(ProcKilled))));
+            }
+        }
+        if task_cont_mode == TaskContinuationMode::Interrupted {
+            ffi_future::set_continuation_mode(TaskContinuationMode::Continue);
+            if self.continue_on_error {
+                self.lock.state.fetch_and(0x7FFF, Release);
+                self.error.set(Some(kerror_unwrapped!(Interrupted)));
+            } else {
+                self.lock.state.fetch_and(0x7FFF, Release);
+                return Poll::Ready((None, Some(kerror_unwrapped!(Interrupted))));
+            }
+        }
+
+        let target = if self.upgrading { 0x8001 } else { 0x8000 };
+
+        if self.lock.state.load(Acquire) != target {
+            wait(self.lock, cx);
+            Poll::Pending
+        } else {
+            Poll::Ready((
+                Some(AsyncRWlockGuard {
+                    lock: self.lock,
+                    marker: core::marker::PhantomData::<AsyncRWLockModeWrite>,
+                }),
+                self.error.take(),
+            ))
         }
     }
 }

@@ -18,7 +18,7 @@ use super::{Inode, InodeIndex, InodeTypeAndPerms};
 pub trait FileSystemFactory: Send + Sync {
     fn uuid(&self) -> Uuid;
     fn name(&self) -> &str;
-    async fn mount(&self, partition: MountedPartition) -> Arc<dyn FileSystem + Send>;
+    async fn mount(&self, partition: MountedPartition) -> Result<Arc<dyn FileSystem + Send>, KernelError>;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +67,7 @@ pub trait FileSystem: Debug + Send + Sync {
         offset: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError>;
+    ) -> ((Inode, u64), Option<KernelError>);
     ///NOTE: the value returned as inode extra data in stat must haeve internal synchronization if
     ///filesystem internal sync is also returned. IF filesystem internal sync is false,
     ///VFS will use a RW lock logic to protect the inode. In this case, the FS can use unsafe
@@ -88,14 +88,14 @@ pub trait FileSystem: Debug + Send + Sync {
         type_mode: InodeTypeAndPerms,
         uid: u16,
         gid: u16,
-    ) -> Result<(Inode, Inode), KernelError>;
+    ) -> ((Inode, Inode), Option<KernelError>);
     //returns the new inodes (parent, child). Reaching link count 0 doesn't remove the file yet
     async fn unlink(
         &self,
         parent_inode: InodeIndex,
         parent_inode_extra_data: &dyn InodeExtraData,
         name: &str,
-    ) -> Result<(Inode, Inode), KernelError>;
+    ) -> ((Inode, Inode), Option<KernelError>);
     //removes the inode and all its data. Link count has to be 0
     async fn remove_inode(&self, inode: InodeIndex) -> Result<(), KernelError>;
     ///returns the new inodes (parent, child)
@@ -105,7 +105,7 @@ pub trait FileSystem: Debug + Send + Sync {
         parent_dir: InodeIndex,
         parent_inode_extra_data: &dyn InodeExtraData,
         name: &str,
-    ) -> Result<(Inode, Inode), KernelError>;
+    ) -> ((Inode, Inode), Option<KernelError>);
     async fn truncate(
         &self,
         inode: InodeIndex,

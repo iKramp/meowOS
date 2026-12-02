@@ -73,8 +73,8 @@ impl VfsAdapterTrait for ProcAdapter {
         _offset: u64,
         _size: u64,
         _buffer: &[PhysAddr],
-    ) -> Result<(crate::vfs::Inode, u64), KernelError> {
-        todo!()
+    ) -> ((crate::vfs::Inode, u64), Option<KernelError>) {
+        todo!();
     }
 
     async fn stat(

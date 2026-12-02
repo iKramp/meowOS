@@ -196,7 +196,7 @@ impl ShellState {
                         lock_w_info!(SHELL_STATE).command_finished();
                         return;
                     };
-                    proc.add_exit_hook(Box::new(move |exit_code| {
+                    proc.add_exit_hook(Box::new(move |exit_code, _| {
                         lock_w_info!(TTY).print(&format!("Process {:x?} exited with code {:X}\n", pid, exit_code));
                         lock_w_info!(SHELL_STATE).command_finished();
                     }));

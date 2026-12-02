@@ -22,7 +22,7 @@ async fn cmd_cat_internal(mut args: CommandSplitter) -> Result<(), KernelError> 
     let path = args.next().ok_or(kerror_unwrapped!(InvalidArgument))?;
     let resolved_path = vfs::resolve_path(&path);
     let file_handle = vfs::open_file((&resolved_path).into(), None, OpenFlags(1), &get_kernel_mount_namespace()).await?;
-    let file_info = vfs::stat_file(&file_handle).await;
+    let file_info = vfs::stat_file(&file_handle).await?;
     let file_size = file_info.size;
     drop(file_info);
     let mut remaining_size = file_size;

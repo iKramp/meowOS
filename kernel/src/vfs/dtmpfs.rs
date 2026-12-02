@@ -6,7 +6,7 @@ use std::{
     boxed::Box,
     collections::btree_map::BTreeMap,
     error::KernelError,
-    kerror, lock_w_info, println,
+    kerror, kerror_unwrapped, lock_w_info, println,
     string::{String, ToString},
     sync::{arc::Arc, no_int_spinlock::NoIntSpinlock},
     vec::Vec,
@@ -54,7 +54,10 @@ impl DtmpfsFactory {
 
 #[async_trait::async_trait]
 impl FileSystemFactory for DtmpfsFactory {
-    async fn mount(&self, _partition: crate::drivers::block_device::disk::MountedPartition) -> Arc<dyn FileSystem + Send> {
+    async fn mount(
+        &self,
+        _partition: crate::drivers::block_device::disk::MountedPartition,
+    ) -> Result<Arc<dyn FileSystem + Send>, KernelError> {
         println!("Mounting dtmpfs");
         let mut inodes = BTreeMap::new();
         inodes.insert(ROOT_INODE_INDEX, DtmpfsNode { children: Vec::new() });
@@ -65,7 +68,7 @@ impl FileSystemFactory for DtmpfsFactory {
                 inode_index: 3,
             }),
         };
-        Arc::new(fs)
+        Ok(Arc::new(fs))
     }
 
     fn uuid(&self) -> Uuid {
@@ -127,8 +130,8 @@ impl FileSystem for Dtmpfs {
         _offset: u64,
         _size: u64,
         _buffer: &[PhysAddr],
-    ) -> Result<(super::Inode, u64), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((super::Inode, u64), Option<KernelError>) {
+        return ((super::Inode::empty(), 0), Some(kerror_unwrapped!(UnsupportedOperation)));
     }
 
     async fn stat(&self, inode: InodeIndex, _parent: InodeIndex) -> Result<super::Inode, KernelError> {
@@ -166,22 +169,49 @@ impl FileSystem for Dtmpfs {
         _type_mode: InodeTypeAndPerms,
         _uid: u16,
         _gid: u16,
-    ) -> Result<(super::Inode, super::Inode), KernelError> {
+    ) -> ((super::Inode, super::Inode), Option<KernelError>) {
         let mut inner = lock_w_info!(self.global_lock);
         let inode_index = inner.inode_index;
         inner.inode_index += 1;
         inner.inodes.insert(inode_index, DtmpfsNode { children: Vec::new() });
 
         let Some(parent_inode) = inner.inodes.get_mut(&parent_dir) else {
-            return kerror!(InodeNotPresent);
+            return (
+                (super::Inode::empty(), super::Inode::empty()),
+                Some(kerror_unwrapped!(InodeNotPresent)),
+            );
         };
+
+        let mut error = None;
 
         parent_inode.children.push((name.to_string(), inode_index));
         drop(inner);
-        Ok((
-            self.stat(parent_dir, parent_dir).await?,
-            self.stat(inode_index, inode_index).await?,
-        ))
+
+        let parent_inode_res = self.stat(parent_dir, parent_dir).await;
+        let parent_inode = match parent_inode_res {
+            Ok(inode) => inode,
+            Err(e) => {
+                if !e.code.fs_continue() {
+                    return ((super::Inode::empty(), super::Inode::empty()), Some(e));
+                }
+                error = Some(e);
+                super::Inode::empty()
+            }
+        };
+
+        let child_inode_res = self.stat(inode_index, inode_index).await;
+        let child_inode = match child_inode_res {
+            Ok(inode) => inode,
+            Err(e) => {
+                if !e.code.fs_continue() {
+                    return ((super::Inode::empty(), super::Inode::empty()), Some(e));
+                }
+                error = Some(e);
+                super::Inode::empty()
+            }
+        };
+
+        ((parent_inode, child_inode), error)
     }
 
     async fn unlink(
@@ -189,8 +219,11 @@ impl FileSystem for Dtmpfs {
         _parent_inode: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(super::Inode, super::Inode), KernelError> {
-        return kerror!(UnsupportedOperation);
+    ) -> ((super::Inode, super::Inode), Option<KernelError>) {
+        (
+            (super::Inode::empty(), super::Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        )
     }
 
     async fn remove_inode(&self, _inode: InodeIndex) -> Result<(), KernelError> {
@@ -203,8 +236,11 @@ impl FileSystem for Dtmpfs {
         _parent_dir: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(super::Inode, super::Inode), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((super::Inode, super::Inode), Option<KernelError>) {
+        (
+            (super::Inode::empty(), super::Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        )
     }
 
     async fn truncate(

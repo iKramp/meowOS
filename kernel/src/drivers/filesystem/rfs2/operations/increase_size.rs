@@ -1,4 +1,5 @@
 use std::boxed::Box;
+use std::error::KernelError;
 
 use crate::memory::addresses::*;
 
@@ -11,14 +12,17 @@ use crate::{
 };
 
 impl Rfs2 {
+    //potentially after a commit point of some other function, always complete operation
     #[heap_future::heap_future]
-    pub(super) async fn increase_file_size(&self, file_root: BlockPtr, new_size: usize) {
-        let mut file_info = self.get_file_info(file_root).await;
+    pub(super) async fn increase_file_size(&self, file_root: BlockPtr, new_size: usize) -> ((), Option<KernelError>) {
+        let mut error = None;
+        let (mut file_info, err) = self.get_file_info(file_root).await;
+        handle_error!(err, error, ());
 
         if new_size < (BLOCK_SIZE_SECTORS - 1) * 512 {
             file_info.size = new_size as u64;
-            self.set_file_info(file_root, file_info).await;
-            return; //small file, no increase
+            let err = self.set_file_info(file_root, file_info).await;
+            return ((), err.err()); //small file, no increase
         }
 
         let current_size = file_info.size;
@@ -28,7 +32,7 @@ impl Rfs2 {
         let needed_blocks = new_size.div_ceil(BLOCK_SIZE_SECTORS * 512);
 
         if needed_blocks <= current_blocks {
-            return;
+            return ((), None);
         }
 
         let needed_levels = {
@@ -46,43 +50,59 @@ impl Rfs2 {
         let current_levels = current_levels.max(needed_levels);
 
         let mut working_block = WorkingBlock::new();
-        self.partition
+        let res = self
+            .partition
             .read(
                 file_root as usize * BLOCK_SIZE_SECTORS + 1,
                 BLOCK_SIZE_SECTORS - 1,
                 &[working_block.phys.0],
             )
             .await;
+        if let Err(e) = res {
+            let e = Some(e);
+            handle_error!(e, error, ());
+        }
         let pointers = working_block.get_as_mut::<[BlockPtr; PTRS_PER_BLOCK]>();
         let last_ptr = (pointers.iter().find(|ptr| **ptr == 0).cloned().unwrap_or(512) as usize).saturating_sub(1);
         let mut left_to_allocate = needed_blocks - current_blocks;
         for i in last_ptr..PTRS_IN_ROOT {
             let mut is_new_block = false;
             if pointers[i] == 0 {
-                let new_block = self.allocate_block().await;
+                let (new_block, err) = self.allocate_block().await;
+                handle_error!(err, error, ());
                 pointers[i] = new_block;
                 is_new_block = true;
             }
-            left_to_allocate -= self
+
+            let (allocated_res, err) = self
                 .increase_file_size_recursively(pointers[i], current_levels - 1, left_to_allocate, is_new_block)
                 .await;
+            handle_error!(err, error, ());
+            left_to_allocate = left_to_allocate.saturating_sub(allocated_res);
+
             if left_to_allocate == 0 {
                 break;
             }
         }
 
-        self.partition
+        let res = self
+            .partition
             .write(
                 file_root as usize * BLOCK_SIZE_SECTORS + 1,
                 BLOCK_SIZE_SECTORS - 1,
                 &[working_block.phys.0],
             )
             .await;
+        if let Err(e) = res {
+            error = Some(e);
+        }
 
         file_info.size = new_size as u64;
         file_info.levels = current_levels;
-        self.set_file_info(file_root, file_info).await;
-        working_block.forget_mem_binding();
+        let res = self.set_file_info(file_root, file_info).await;
+        handle_error!(ro, res, error, ());
+
+        ((), error)
     }
 
     #[heap_future::heap_future]
@@ -92,34 +112,40 @@ impl Rfs2 {
         current_level: u8,
         left_blocks_to_allocate: usize,
         new_block: bool,
-    ) -> usize {
+    ) -> (usize, Option<KernelError>) {
+        let mut error = None;
         if current_level == 0 {
             if !new_block {
-                return 0;
+                return (0, None);
             }
             let frame = physical_allocator::allocate();
             unsafe { memset_at_addr(&frame, 0, 4096) };
-            self.partition
+            if let Err(e) = self
+                .partition
                 .write(
                     working_block_ptr as usize * BLOCK_SIZE_SECTORS,
                     BLOCK_SIZE_SECTORS,
                     &[frame.0],
                 )
-                .await;
-
-            return 1; //final block, does not contain pointers
+                .await
+            {
+                error = Some(e);
+            }
+            return (1, error); //final block, does not contain pointers
         }
 
         let mut working_block = WorkingBlock::new();
 
         if !new_block {
-            self.partition
+            let res = self
+                .partition
                 .read(
                     working_block_ptr as usize * BLOCK_SIZE_SECTORS,
                     BLOCK_SIZE_SECTORS,
                     &[working_block.phys.0],
                 )
                 .await;
+            handle_error!(ro, res, error, 0);
         } else {
             unsafe { memset_at_addr(&working_block.phys, 0, 4096) };
         }
@@ -132,13 +158,15 @@ impl Rfs2 {
         for i in last_ptr..PTRS_PER_BLOCK {
             let mut is_new_block = false;
             if pointers[i] == 0 {
-                let new_block = self.allocate_block().await;
+                let (new_block, err) = self.allocate_block().await;
+                handle_error!(err, error, allocated);
                 pointers[i] = new_block;
                 is_new_block = true;
             }
-            let allocated_here = self
+            let (allocated_here, err) = self
                 .increase_file_size_recursively(pointers[i], current_level - 1, left_to_allocate, is_new_block)
                 .await;
+            handle_error!(err, error, allocated);
             left_to_allocate = left_to_allocate.saturating_sub(allocated_here);
             allocated += allocated_here;
             if left_to_allocate == 0 {
@@ -146,48 +174,62 @@ impl Rfs2 {
             }
         }
 
-        allocated
+        (allocated, error)
     }
 
     #[heap_future::heap_future]
-    async fn increase_file_depth(&self, file_root: BlockPtr, increase_by: i8) {
+    async fn increase_file_depth(&self, file_root: BlockPtr, increase_by: i8) -> ((), Option<KernelError>) {
+        let mut error = None;
         if increase_by <= 0 {
-            return;
+            return ((), error);
         }
 
         let mut working_block = WorkingBlock::new();
         *working_block.get_as_mut::<[u8; 4096]>() = [0_u8; 4096];
 
-        self.partition
+        let err = self
+            .partition
             .read(
                 file_root as usize * BLOCK_SIZE_SECTORS + 1,
                 BLOCK_SIZE_SECTORS - 1,
                 &[working_block.phys.0],
             )
             .await;
+        handle_error!(ro, err, error, ());
 
         for _ in 0..increase_by {
-            let new_block = self.allocate_block().await;
-            self.partition
+            let (new_block, err) = self.allocate_block().await;
+            handle_error!(err, error, ());
+            if let Err(e) = self
+                .partition
                 .write(
                     new_block as usize * BLOCK_SIZE_SECTORS,
                     BLOCK_SIZE_SECTORS,
                     &[working_block.phys.0],
                 )
-                .await;
+                .await
+            {
+                let e = Some(e);
+                handle_error!(e, error, ());
+            }
 
             *working_block.get_as_mut::<[u8; 4096]>() = [0_u8; 4096];
             *working_block.get_as_mut::<BlockPtr>() = new_block;
         }
 
-        self.partition
+        if let Err(e) = self
+            .partition
             .write(
                 file_root as usize * BLOCK_SIZE_SECTORS,
                 BLOCK_SIZE_SECTORS,
                 &[working_block.phys.0],
             )
-            .await;
+            .await
+        {
+            let e = Some(e);
+            handle_error!(e, error, ());
+        }
 
-        working_block.forget_mem_binding();
+        ((), error)
     }
 }

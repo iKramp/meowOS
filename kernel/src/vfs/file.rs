@@ -187,12 +187,12 @@ pub(in crate::vfs) async fn get_open_file(
         file_storage.open_files.remove(&inode_id);
     }
 
-    let empty_inode = unsafe { Inode::empty() };
+    let empty_inode = Inode::empty();
     let dummy_open_file = Arc::new(OpenFile {
         inode: ManuallyDrop::new(AsyncRWlock::new(empty_inode)),
     });
     let open_file_clone = dummy_open_file.clone();
-    let mut inode_lock = open_file_clone.inode.lock_write().await; //instant because no other holders exist
+    let mut inode_lock = open_file_clone.inode.lock_write().await?; //instant because no other holders exist
     file_storage.open_files.insert(inode_id, Arc::downgrade(&dummy_open_file));
 
     drop(file_storage);

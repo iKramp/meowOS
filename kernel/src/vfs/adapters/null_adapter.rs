@@ -93,8 +93,8 @@ impl VfsAdapterTrait for NullAdapter {
         _offset: u64,
         size: u64,
         _buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
-        Ok((self.get_inode(inode), size))
+    ) -> ((Inode, u64), Option<KernelError>) {
+        ((self.get_inode(inode), size), None)
     }
 
     async fn stat(&self, inode: crate::vfs::InodeIndex, _parent: crate::vfs::InodeIndex) -> Result<Inode, KernelError> {

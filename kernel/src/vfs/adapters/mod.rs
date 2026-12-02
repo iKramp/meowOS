@@ -1,5 +1,5 @@
 use core::{fmt::Debug, sync::atomic::AtomicU32};
-use std::{boxed::Box, error::KernelError, kerror};
+use std::{boxed::Box, error::KernelError, kerror, kerror_unwrapped};
 
 use crate::{
     drivers::block_device::disk::DirEntry,
@@ -13,7 +13,6 @@ use crate::{
 use super::{DeviceDetails, DeviceId, Inode, InodeIndex, Vfs, filesystem_trait::FileSystem};
 
 mod fb_adapter;
-mod net_adapter;
 mod null_adapter;
 mod proc_adapter;
 mod static_fs_adapter;
@@ -89,7 +88,7 @@ pub trait VfsAdapterTrait: Debug + Send + Sync {
         offset: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError>;
+    ) -> ((Inode, u64), Option<KernelError>);
     async fn stat(&self, inode: InodeIndex, parent: InodeIndex) -> Result<Inode, KernelError>;
 }
 
@@ -150,7 +149,7 @@ impl<T: VfsAdapterTrait> FileSystem for T {
         offset: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
+    ) -> ((Inode, u64), Option<KernelError>) {
         VfsAdapterTrait::write(self, inode, f_handle_extra_data, inode_extra_data, offset, size, buffer).await
     }
 
@@ -179,8 +178,11 @@ impl<T: VfsAdapterTrait> FileSystem for T {
         _type_mode: super::InodeTypeAndPerms,
         _uid: u16,
         _gid: u16,
-    ) -> Result<(Inode, Inode), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        return (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        );
     }
 
     async fn unlink(
@@ -188,8 +190,11 @@ impl<T: VfsAdapterTrait> FileSystem for T {
         _parent_inode: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(Inode, Inode), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        )
     }
 
     async fn remove_inode(&self, _inode: InodeIndex) -> Result<(), KernelError> {
@@ -202,8 +207,11 @@ impl<T: VfsAdapterTrait> FileSystem for T {
         _parent_dir: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(Inode, Inode), KernelError> {
-        kerror!(UnsupportedOperation)
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        )
     }
 
     async fn truncate(

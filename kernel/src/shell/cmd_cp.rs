@@ -149,7 +149,7 @@ async fn copy_file(
     let buffer = physical_allocator::allocate();
     let buffer_slice = [buffer.0];
 
-    let inode = vfs::stat_file(source).await;
+    let inode = vfs::stat_file(source).await?;
     let mut total_size = inode.size;
     drop(inode);
 

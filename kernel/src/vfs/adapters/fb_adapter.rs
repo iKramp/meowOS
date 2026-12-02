@@ -2,7 +2,7 @@ use core::sync::atomic::AtomicU64;
 use std::{
     boxed::Box,
     error::KernelError,
-    kerror, println,
+    kerror, kerror_unwrapped, println,
     sync::{arc::Arc, once_lock::OnceLock},
 };
 
@@ -147,7 +147,7 @@ impl VfsAdapterTrait for FbAdapter {
         mut fb_offset: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
+    ) -> ((Inode, u64), Option<KernelError>) {
         let dimensions = vga::vga_driver::get_dimensions();
         let width = dimensions.0 as u32;
         let height = dimensions.1 as u32;
@@ -156,7 +156,7 @@ impl VfsAdapterTrait for FbAdapter {
         fb_offset /= 3; // Each pixel consists of 3 bytes (RGB)
 
         if buffer.len() != size.div_ceil(4096) as usize {
-            return kerror!(InvalidArgument);
+            return ((self.get_inode(inode), size), Some(kerror_unwrapped!(InvalidArgument)));
         }
 
         for _ in 0..(size / 3) {
@@ -184,7 +184,7 @@ impl VfsAdapterTrait for FbAdapter {
             fb_offset += 1;
         }
 
-        Ok((self.get_inode(inode), size))
+        ((self.get_inode(inode), size), None)
     }
 
     async fn stat(&self, inode: crate::vfs::InodeIndex, _parent: InodeIndex) -> Result<Inode, KernelError> {

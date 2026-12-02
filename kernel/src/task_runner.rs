@@ -8,6 +8,7 @@ use std::{
     alloc::collections::BTreeMap,
     boxed::Box,
     ffi_future::{
+        TaskContinuationMode,
         future::{Future, Poll},
         wake::*,
     },
@@ -21,17 +22,10 @@ use std::{
 use crate::{
     acpi::cpu_locals::CpuLocals,
     arch,
-    proc::{self, Pid, ProcessData},
+    proc::{self, Pid, ProcessData, get_proc},
 };
 
 static REPEATING_TASKS: RWSpinlock<Vec<Box<dyn Fn() + Send>>> = RWSpinlock::new(Vec::new());
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskContinuationMode {
-    Continue,
-    ProcKilled,
-    Interrupted,
-}
 
 pub fn add_repeating_task(task: Box<dyn Fn() + Send>) {
     let mut tasks = w_lock_w_info!(REPEATING_TASKS);
@@ -56,12 +50,14 @@ pub fn has_tasks_to_process() -> bool {
 pub fn block_task<T>(task: Future<T>) -> T {
     let mut locals = CpuLocals::get_mut();
     locals.lock_info.blocking_task();
+    drop(locals);
     let data = loop {
         match unsafe { (task.poll_fn)(task.data, Waker::noop()) } {
             Poll::Ready(data) => break data,
             Poll::Pending => {}
         }
     };
+    locals = CpuLocals::get_mut();
     locals.lock_info.unblocking_task();
     data
 }
@@ -73,6 +69,7 @@ struct AsyncTaskWrapper<'a> {
     task: AsyncTask<'a>,
     proc_id: Option<Pid>,
     id: u64,
+    times_polled: u64,
 }
 
 impl core::fmt::Debug for AsyncTaskWrapper<'_> {
@@ -140,6 +137,16 @@ impl StdFuture for YieldOnce {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> StdPoll<Self::Output> {
+        let mut locals = CpuLocals::get_mut();
+        //ack, for debug purposes, but don't do anything with it. Yield once
+        if locals.async_task_continue_mode == TaskContinuationMode::Interrupted {
+            locals.async_task_continue_mode = TaskContinuationMode::Continue;
+        }
+        if locals.async_task_continue_mode == TaskContinuationMode::ProcKilled {
+            locals.async_task_continue_mode = TaskContinuationMode::Continue;
+        }
+        drop(locals);
+
         if self.yielded {
             StdPoll::Ready(())
         } else {
@@ -169,10 +176,21 @@ pub extern "C" fn add_task(task: AsyncTask<'static>, pid: PidOption) {
         PidOption::Some(pid) => Some(pid),
     };
 
-    let internal = AsyncTaskWrapper { task, proc_id: pid, id };
+    let internal = AsyncTaskWrapper {
+        task,
+        proc_id: pid,
+        id,
+        times_polled: 0,
+    };
 
     let mut task_list = lock_w_info!(locals.async_task_data.task_list);
     task_list.insert(id, internal);
+
+    if let Some(pid) = pid {
+        if let Some(proc) = get_proc(pid) {
+            proc.get_mutable().add_async_task(id);
+        }
+    }
 }
 
 pub fn wake_task(task_id: u64, apic_id: u8) {
@@ -220,7 +238,7 @@ fn wake_tasks_in_list(locals: &mut CpuLocals) {
 
 //moves task to the specified list. This effectively wakes the task
 //A task may be moved Waiting/Active -> Interrupted -> Killed (or waiting/active directly to killed)
-fn interrupt_task(task_id: u64, killed: bool) {
+pub fn interrupt_task(task_id: u64, killed: bool) {
     let locals = CpuLocals::get();
     let lists = [
         &locals.async_task_data.task_list,
@@ -295,6 +313,7 @@ pub fn process_task_list(list: TaskContinuationMode) {
         } else {
             proc = None;
         }
+        drop(locals);
         switch_mem_tree(&mut None, proc.as_ref());
         let task_process_start = Instant::now();
         process_single_task(task.1, list);
@@ -343,19 +362,25 @@ fn ros_waker(data: Box<WakerData>) -> Waker {
     unsafe { Waker::from_raw(ros_raw_waker(data)) }
 }
 
-fn process_single_task(task: AsyncTaskWrapper<'static>, cont_mode: TaskContinuationMode) {
+fn process_single_task(mut task: AsyncTaskWrapper<'static>, cont_mode: TaskContinuationMode) {
     let mut locals = CpuLocals::get_mut();
     let apic_id = locals.apic_id;
     locals.current_async_task_id = Some(task.id);
-    locals.async_task_continue_mode = cont_mode;
+    if task.times_polled > 0 {
+        locals.async_task_continue_mode = cont_mode;
+    } else {
+        //task likely can't ack the continuation mode on the first poll
+        locals.async_task_continue_mode = TaskContinuationMode::Continue;
+    }
     drop(locals);
 
     let waker_data = Box::new(WakerData {
         apic_id,
         task_id: task.id,
     });
-    // let result = task.task.as_mut().poll(&mut Context::from_waker(&ros_waker(waker_data)));
     let result = unsafe { (task.task.poll_fn)(task.task.data, &ros_waker(waker_data)) };
+
+    task.times_polled += 1;
 
     #[cfg(debug_assertions)]
     {
@@ -370,7 +395,13 @@ fn process_single_task(task: AsyncTaskWrapper<'static>, cont_mode: TaskContinuat
         Poll::Pending => {
             sleep_task(task);
         }
-        Poll::Ready(_) => {}
+        Poll::Ready(_) => {
+            if let Some(pid) = task.proc_id {
+                if let Some(proc) = get_proc(pid) {
+                    proc.get_mutable().remove_async_task(task.id);
+                }
+            }
+        }
     }
 }
 

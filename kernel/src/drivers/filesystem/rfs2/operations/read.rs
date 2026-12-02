@@ -1,5 +1,5 @@
 use crate::memory::addresses::*;
-use std::{Box, error::KernelError, kerror, println, vec::Vec};
+use std::{Box, error::KernelError, kerror_unwrapped, println, vec::Vec};
 
 use crate::{
     drivers::filesystem::rfs2::{BLOCK_SIZE_SECTORS, BlockPtr, Rfs2, operations::PTRS_PER_BLOCK},
@@ -7,7 +7,7 @@ use crate::{
 };
 
 impl Rfs2 {
-    pub(super) async fn read_locked_pointers(&self, pointers: &[BlockPtr], buffer: &[PhysAddr]) {
+    pub(super) async fn read_locked_pointers(&self, pointers: &[BlockPtr], buffer: &[PhysAddr]) -> Result<(), KernelError> {
         let mut curr_ptr = pointers[0];
         let mut curr_index = 0;
         let mut curr_size = 1;
@@ -26,7 +26,7 @@ impl Rfs2 {
                     curr_size * BLOCK_SIZE_SECTORS,
                     &buffer[curr_index..(curr_index + curr_size)],
                 )
-                .await;
+                .await?;
             curr_ptr = *ptr;
             curr_index += curr_size;
             curr_size = 1;
@@ -37,7 +37,8 @@ impl Rfs2 {
                 curr_size * BLOCK_SIZE_SECTORS,
                 &buffer[curr_index..(curr_index + curr_size)],
             )
-            .await;
+            .await?;
+        Ok(())
     }
 
     #[heap_future::heap_future]
@@ -58,10 +59,13 @@ impl Rfs2 {
                 buffer.len(),
                 size_bytes
             );
-            return kerror!(InvalidArgument);
+            return Err(kerror_unwrapped!(InvalidArgument));
         }
 
-        let file_info = self.get_file_info(file_root).await;
+        let (file_info, err) = self.get_file_info(file_root).await;
+        if let Some(e) = err {
+            return Err(e);
+        }
 
         if offset_blocks * 4096 > file_info.size {
             println!("offset is beyond file size, nothing to read");
@@ -75,7 +79,7 @@ impl Rfs2 {
                 BLOCK_SIZE_SECTORS - 1,
                 &working_block.0.get_addresses().collect::<Vec<_>>(),
             )
-            .await;
+            .await?;
 
         let small_file = file_info.levels == 0;
         if small_file {
@@ -89,7 +93,7 @@ impl Rfs2 {
 
             unsafe { core::ptr::copy_nonoverlapping(src_virt.start.0 as *const u8, dest_virt.0 as *mut u8, size_bytes as usize) };
 
-            return Ok(file_info.size.min(size_bytes) as u64);
+            return Ok(file_info.size.min(size_bytes));
         }
         println!("reading multi-level file");
 
@@ -115,14 +119,14 @@ impl Rfs2 {
             let ptrs_slice = unsafe { core::slice::from_raw_parts(ptr_virt.0 as *const BlockPtr, ptrs_to_read) };
 
             if current_ptr_level == levels {
-                self.read_locked_pointers(ptrs_slice, buffer).await;
+                self.read_locked_pointers(ptrs_slice, buffer).await?;
 
                 break;
             } else {
                 let new_working_physical = physical_allocator::allocate_contiguous(ptrs_to_read as u32);
                 current_range = new_working_physical;
                 self.read_locked_pointers(ptrs_slice, &current_range.0.get_addresses().collect::<Vec<_>>())
-                    .await;
+                    .await?;
 
                 current_ptr_level += 1;
             }

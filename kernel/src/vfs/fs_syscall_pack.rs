@@ -375,24 +375,28 @@ fn fseek(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
 
     let proc_clone = proc.downgrade();
     let task = async move {
-        let inode = file_handle.open_file.inode.lock_read().await;
-        let f_size = inode.size;
-        let current_pos = file_handle.position.load(Ordering::Acquire);
+        let mut ret = u64::MAX;
+        if let Ok(inode) = file_handle.open_file.inode.lock_read().await {
+            let f_size = inode.size;
+            let current_pos = file_handle.position.load(Ordering::Acquire);
 
-        let new_pos = match mode {
-            FileSeekMode::Start => offset,
-            FileSeekMode::Current => current_pos as i64 + offset,
-            FileSeekMode::End => f_size as i64 + offset,
-        };
+            let new_pos = match mode {
+                FileSeekMode::Start => offset,
+                FileSeekMode::Current => current_pos as i64 + offset,
+                FileSeekMode::End => f_size as i64 + offset,
+            };
 
-        let new_pos = new_pos.max(0).min(f_size as i64) as u64;
-        file_handle.position.store(new_pos, Ordering::Release);
-        file_handle.reached_eof.store(false, Ordering::Release);
+            let new_pos = new_pos.max(0).min(f_size as i64) as u64;
+            file_handle.position.store(new_pos, Ordering::Release);
+            file_handle.reached_eof.store(false, Ordering::Release);
+
+            ret = new_pos;
+        }
 
         let Some(proc) = proc_clone.upgrade() else {
             return; //proc was killed
         };
-        proc.set_syscall_return(&[new_pos]);
+        proc.set_syscall_return(&[ret]);
         crate::proc::wake_process(proc.pid())
     };
 
@@ -587,7 +591,14 @@ fn fstat(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
 
     let proc_clone = proc.downgrade();
     let task = async move {
-        let stat_result = vfs::stat_file(file_handle.get()).await;
+        let Ok(stat_result) = vfs::stat_file(file_handle.get()).await else {
+            let Some(proc) = proc_clone.upgrade() else {
+                return; //proc was killed
+            };
+            proc.set_syscall_return(&[u64::MAX]);
+            crate::proc::wake_process(proc.pid());
+            return;
+        };
         let userspace_inode = stat_result.to_userspace_inode();
         drop(stat_result);
 

@@ -6,10 +6,11 @@ use std::queue::DataQueueHead;
 use std::sync::arc::Arc;
 use std::sync::no_int_spinlock::NoIntSpinlock;
 use std::sync::once_lock::OnceLock;
-use std::{kerror, lock_w_info, println};
+use std::{kerror, kerror_unwrapped, lock_w_info, println};
 
 use uuid::Uuid;
 
+use crate::acpi::cpu_locals;
 use crate::memory::addresses::{PhysAddr, VirtAddr};
 use crate::tty::{self, TTY};
 use crate::vfs::file::FileHandleExtraData;
@@ -75,12 +76,23 @@ static WAIT_QUEUE: NoIntSpinlock<DataQueueHead<Waker>> = NoIntSpinlock::new(Data
 struct TtyWaiter;
 
 impl Future for TtyWaiter {
-    type Output = ();
+    type Output = Result<(), KernelError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Self::Output> {
+        let mut locals = cpu_locals::CpuLocals::get_mut();
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::Interrupted {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            return Poll::Ready(kerror!(Interrupted));
+        }
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::ProcKilled {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            return Poll::Ready(kerror!(ProcKilled));
+        }
+        drop(locals);
+
         let mut wait_queue = lock_w_info!(WAIT_QUEUE);
         if lock_w_info!(tty::TTY).data_len() > 0 {
-            Poll::Ready(())
+            Poll::Ready(Ok(()))
         } else {
             wait_queue.push(cx.waker().clone());
             Poll::Pending
@@ -117,7 +129,7 @@ impl VfsAdapterTrait for TtyAdapter {
                         return Ok((0, FileReadResult::TemporaryEof));
                     }
                     drop(input);
-                    TtyWaiter.await;
+                    TtyWaiter.await?;
                 }
             }
         };
@@ -165,11 +177,11 @@ impl VfsAdapterTrait for TtyAdapter {
         _offset: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
+    ) -> ((Inode, u64), Option<KernelError>) {
         let tty = lock_w_info!(tty::TTY);
         for i in 0..(size / 4096) {
             let Some(phys_ptr) = buffer.get(i as usize) else {
-                return kerror!(InvalidArgument);
+                return ((self.get_inode(inode), 0), Some(kerror_unwrapped!(InvalidArgument)));
             };
             let virt_ptr: VirtAddr = (*phys_ptr).into();
             let ptr = virt_ptr.0 as *const u8;
@@ -177,7 +189,7 @@ impl VfsAdapterTrait for TtyAdapter {
             tty.print(str);
         }
         let Some(phys_ptr) = buffer.last() else {
-            return Ok((self.get_inode(inode), size));
+            return ((self.get_inode(inode), size), None);
         };
         let virt_ptr: VirtAddr = (*phys_ptr).into();
         let ptr = virt_ptr.0 as *const u8;
@@ -187,7 +199,7 @@ impl VfsAdapterTrait for TtyAdapter {
 
         drop(tty);
 
-        Ok((self.get_inode(inode), size))
+        ((self.get_inode(inode), size), None)
     }
 
     async fn stat(&self, inode: crate::vfs::InodeIndex, _parent: InodeIndex) -> Result<Inode, KernelError> {

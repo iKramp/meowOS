@@ -48,11 +48,11 @@ pub enum FileReadResult {
     Invalid = 3,
 }
 
-pub async fn add_disk(disk: Arc<dyn BlockDevice>) -> Uuid {
+pub async fn add_disk(disk: Arc<dyn BlockDevice>) -> Result<Uuid, KernelError> {
     //for now only GPT
     let gpt_driver = GPTDriver {};
-    let disk_uuid = gpt_driver.guid(disk.get()).await;
-    let partitions = gpt_driver.partitions(disk.get()).await;
+    let disk_uuid = gpt_driver.guid(disk.get()).await?;
+    let partitions = gpt_driver.partitions(disk.get()).await?;
     let partition_guids: Vec<Uuid> = partitions.iter().map(|(guid, _)| *guid).collect();
 
     let mut vfs = lock_w_info!(VFS);
@@ -71,7 +71,7 @@ pub async fn add_disk(disk: Arc<dyn BlockDevice>) -> Uuid {
         );
     }
 
-    disk_uuid
+    Ok(disk_uuid)
 }
 
 //called after unmounting all partitions or when it was forcibly removed
@@ -161,7 +161,8 @@ pub async fn mount_blkdev_partition(
         disk: disk_cloned,
         partition,
     };
-    let fs = fs_factory.mount(mounted_partition).await;
+    let fs = fs_factory.mount(mounted_partition).await?;
+
     if let Err(e) = mount_filesystem(mountpoint, fs.clone(), part_id, namespace).await {
         let _ = fs.unmount().await; //double error...???
         Err(e)
@@ -220,15 +221,17 @@ async fn make_new_root_checks(fs: &Arc<dyn FileSystem + Send>) -> Result<(), Ker
         if !root_dirs.iter().any(|entry| entry.name.as_ref() == *required_dir) {
             println!("Root filesystem is missing required directory {required_dir}, creating it");
             //create the required directory
-            fs.create(
-                required_dir,
-                ROOT_INODE_INDEX,
-                &*inode.extra_data,
-                InodeTypeAndPerms::new_dir(0o755),
-                0,
-                0,
-            )
-            .await?;
+            let (_, res) = fs
+                .create(
+                    required_dir,
+                    ROOT_INODE_INDEX,
+                    &*inode.extra_data,
+                    InodeTypeAndPerms::new_dir(0o755),
+                    0,
+                    0,
+                )
+                .await;
+            res.map_or(Ok(()), Err)?;
         }
     }
 
@@ -397,7 +400,7 @@ pub async fn open_file(
 }
 
 pub async fn get_dir_entries(file_handle: &FileHandle) -> Result<Box<[DirEntry]>, KernelError> {
-    let inode = file_handle.open_file.inode.lock_read().await;
+    let inode = file_handle.open_file.inode.lock_read().await?;
 
     if !inode.type_mode.is_dir() {
         println!("file {:?} is not a directory", file_handle.inode);
@@ -424,7 +427,7 @@ pub async fn create_file(parent_dir: &FileHandle, name: &str, inode_type: InodeT
         return kerror!(UnsupportedOperation);
     }
 
-    let mut parent_inode = parent_dir.open_file.inode.lock_write().await;
+    let mut parent_inode = parent_dir.open_file.inode.lock_write().await?;
     let mut vfs = lock_w_info!(VFS);
     let device_details = vfs
         .devices
@@ -438,9 +441,10 @@ pub async fn create_file(parent_dir: &FileHandle, name: &str, inode_type: InodeT
     let fs = fs.clone();
     drop(vfs);
 
-    let (new_parent_inode, file_inode) = fs
+    let ((new_parent_inode, file_inode), err) = fs
         .create(name, parent_inode.index, &*parent_inode.extra_data, inode_type, 0, 0)
-        .await?;
+        .await;
+    err.map_or(Ok(()), Err)?;
     println!(
         "create file returned file and parent inodes: {:X?}, {:X?}",
         file_inode, new_parent_inode
@@ -463,8 +467,8 @@ pub async fn link_file(parent_dir: &FileHandle, name: &str, target: &FileHandle)
         return kerror!(UnsupportedOperation);
     }
 
-    let mut parent_inode = parent_dir.open_file.inode.lock_write().await;
-    let target_inode = target.open_file.inode.lock_read().await;
+    let mut parent_inode = parent_dir.open_file.inode.lock_write().await?;
+    let target_inode = target.open_file.inode.lock_read().await?;
 
     let parent_device = parent_inode.device;
     let target_device = target_inode.device;
@@ -486,9 +490,10 @@ pub async fn link_file(parent_dir: &FileHandle, name: &str, target: &FileHandle)
     let fs = fs.clone();
     drop(vfs);
 
-    let (new_parent_inode, _new_child_inode) = fs
+    let ((new_parent_inode, _new_child_inode), err) = fs
         .link(target_inode.index, parent_inode.index, &*parent_inode.extra_data, name)
-        .await?;
+        .await;
+    err.map_or(Ok(()), Err)?;
     println!("link file returned new parent inode: {:X?}", new_parent_inode);
     let child_id = InodeIdentifier {
         device_id: parent_inode.device,
@@ -497,7 +502,8 @@ pub async fn link_file(parent_dir: &FileHandle, name: &str, target: &FileHandle)
     fs_tree::link_inode(parent_dir.inode, name.to_string().into_boxed_str(), child_id);
     parent_inode.update_from(&new_parent_inode);
 
-    let mut write_lock = target_inode.upgrade_to_write().await;
+    //ignore error here. Operation has completed successfully
+    let (mut write_lock, _) = target_inode.upgrade_to_write_continue_on_error().await;
 
     write_lock.link_cnt += 1;
 
@@ -512,7 +518,7 @@ pub async fn unlink_file(parent_dir: &FileHandle, name: &str) -> Result<(), Kern
         return kerror!(UnsupportedOperation);
     }
 
-    let mut parent_inode = parent_dir.open_file.inode.lock_write().await;
+    let mut parent_inode = parent_dir.open_file.inode.lock_write().await?;
 
     let mut vfs = lock_w_info!(VFS);
     let device_details = vfs
@@ -527,7 +533,8 @@ pub async fn unlink_file(parent_dir: &FileHandle, name: &str) -> Result<(), Kern
     let fs = fs.clone();
     drop(vfs);
 
-    let (new_parent_inode, new_child_inode) = fs.unlink(parent_inode.index, &*parent_inode.extra_data, name).await?;
+    let ((new_parent_inode, new_child_inode), err) = fs.unlink(parent_inode.index, &*parent_inode.extra_data, name).await;
+    err.map_or(Ok(()), Err)?;
     //ignore error, at most there's no entry, but that shouldn't matter too much
     fs_tree::unlink_inode(parent_dir.inode, name);
 
@@ -543,7 +550,9 @@ pub async fn unlink_file(parent_dir: &FileHandle, name: &str) -> Result<(), Kern
         },
     )
     .await?;
-    let mut child_inode = child_file.inode.lock_write().await;
+
+    //ignore error here. Operation has completed successfully
+    let (mut child_inode, _) = child_file.inode.lock_write_continue_on_error().await;
     child_inode.link_cnt -= 1;
 
     Ok(())
@@ -559,7 +568,7 @@ pub async fn write_file(file_handle: &FileHandle, buffer: &[PhysAddr], size: u64
     let mut inode = if internal_sync {
         None
     } else {
-        Some(file_handle.open_file.inode.lock_write().await)
+        Some(file_handle.open_file.inode.lock_write().await?)
     };
 
     let desired_offset = if file_handle.file_flags.append()
@@ -588,7 +597,7 @@ pub async fn write_file(file_handle: &FileHandle, buffer: &[PhysAddr], size: u64
     let fs = fs.clone();
     drop(vfs);
 
-    let res = fs
+    let (res, err) = fs
         .write(
             inode_index,
             &*file_handle.fs_extra_data,
@@ -597,7 +606,8 @@ pub async fn write_file(file_handle: &FileHandle, buffer: &[PhysAddr], size: u64
             size,
             buffer,
         )
-        .await?;
+        .await;
+    err.map_or(Ok(()), Err)?;
 
     if LOG_COMMON_OPERATIONS {
         println!("Wrote {} bytes", res.1);
@@ -616,7 +626,7 @@ pub async fn write_file(file_handle: &FileHandle, buffer: &[PhysAddr], size: u64
     Ok(res.1)
 }
 
-pub async fn stat_file<'a>(file_handle: &'a FileHandle) -> AsyncRWlockGuard<'a, Inode, AsyncRWLockModeRead> {
+pub async fn stat_file<'a>(file_handle: &'a FileHandle) -> Result<AsyncRWlockGuard<'a, Inode, AsyncRWLockModeRead>, KernelError> {
     file_handle.open_file.inode.lock_read().await
 }
 
@@ -645,7 +655,7 @@ pub async fn read_file(
     let (size, inode) = if internal_sync {
         (size, None)
     } else {
-        let inode = file_handle.open_file.inode.lock_read().await;
+        let inode = file_handle.open_file.inode.lock_read().await?;
         let size = size.min(inode.size.saturating_sub(offset));
         (size, Some(inode))
     };

@@ -60,7 +60,7 @@ async fn tree_inode(file: &FileHandle, path: &mut Vec<Box<str>>, depth: usize) -
 async fn tree_file(file: &FileHandle, depth: usize) -> Result<(), KernelError> {
     let phys_frame = physical_allocator::allocate();
     let buf = [phys_frame.0];
-    let file_size = vfs::stat_file(file).await.size.min(64);
+    let file_size = vfs::stat_file(file).await?.size.min(64);
     let bytes_read = vfs::read_file(file, &buf, file_size, false).await?.0.min(file_size);
     let virt: VirtAddr = phys_frame.0.into();
     let ptr = virt.0 as *const u8;

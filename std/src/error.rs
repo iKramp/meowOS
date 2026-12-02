@@ -29,7 +29,20 @@ pub enum KernelErrorCode {
     Interrupted,
 }
 
-#[derive(Debug)]
+impl KernelErrorCode {
+    /// Returns true for errors on which the filesystem should still continue with the operation
+    /// until the first fs consistent point
+    pub fn fs_continue(&self) -> bool {
+        #[allow(clippy::match_like_matches_macro)]
+        match self {
+            KernelErrorCode::ProcKilled => true,
+            KernelErrorCode::Interrupted => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct KernelError {
     pub code: KernelErrorCode,
     pub line: u32,
@@ -90,8 +103,8 @@ impl core::fmt::Display for KernelErrorCode {
             KernelErrorCode::InvalidProcessFile => write!(f, "Invalid process file (not valid ELF)"),
             KernelErrorCode::OutOfMemory => write!(f, "Out of memory"),
 
-            KernelErrorCode::ProcKilled => write!(f, "Process was killed"),
-            KernelErrorCode::Interrupted => write!(f, "Operation was interrupted"),
+            KernelErrorCode::ProcKilled => write!(f, "Operation was interrupted because the calling process was killed"),
+            KernelErrorCode::Interrupted => write!(f, "Operation was interrupted by an external factor (signal)"),
         }
     }
 }

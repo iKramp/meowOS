@@ -97,7 +97,7 @@ impl Inode {
         self.stat_change_time = other.stat_change_time;
     }
 
-    pub unsafe fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             index: 0,
             device: unsafe { DeviceId(0) },

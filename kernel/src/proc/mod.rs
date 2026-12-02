@@ -14,6 +14,7 @@ use std::{
 
 use crate::{
     arch,
+    interrupts::InterruptProcessorState,
     memory::{addresses::*, physical_allocator},
     proc::{context::builder::create_process_from_context, namespaces::*},
     vfs::{self, ResolvedPathBorrowed, file::OpenFlags},
@@ -79,7 +80,7 @@ pub fn init_ap() {
 #[heap_future::heap_future]
 pub async fn run_process_default_env(path: ResolvedPathBorrowed<'_>, cmdline: &str, cwd: &str) -> Result<Pid, KernelError> {
     let file_handle = vfs::open_file(path, None, OpenFlags(1), &get_kernel_mount_namespace()).await?;
-    let stat = vfs::stat_file(&file_handle).await;
+    let stat = vfs::stat_file(&file_handle).await?;
     let buf_pages = stat.size.div_ceil(4096);
     let phys_buf = physical_allocator::allocate_contiguous(buf_pages as u32);
     let buf = VirtRange::from(&phys_buf);
@@ -117,6 +118,23 @@ pub async fn run_process_default_env(path: ResolvedPathBorrowed<'_>, cmdline: &s
     drop(phys_buf); //delay drop
 
     Ok(new_pid)
+}
+
+pub fn spawn_process(cpu_state: InterruptProcessorState, namespaces: ProcNamespaces, name: &str) -> Result<Pid, KernelError> {
+    let pid = Pid(PROCESS_ID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+    let process_data = ProcessData::new(
+        pid,
+        false,
+        name.to_string().into_boxed_str(),
+        CpuStateType::Interrupt(cpu_state),
+        namespaces,
+    );
+
+    let mut scheduler_lock = lock_w_info!(SCHEDULER);
+    let scheduler = unsafe { scheduler_lock.assume_init_mut() };
+    scheduler.accept_new_process(pid, process_data);
+
+    Ok(pid)
 }
 
 pub fn switch_to_generic_mem_tree() {

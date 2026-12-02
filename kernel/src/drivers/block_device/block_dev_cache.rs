@@ -157,7 +157,7 @@ impl BlockDeviceCache {
         //is dirty
         let save_procedure = Box::new(move |disk: Arc<dyn BlockDevice>| {
             let fut = async move {
-                disk.write(entry.0, 1, &[PhysAddr(entry.1.data.as_ptr() as u64)]).await;
+                let _ = disk.write(entry.0, 1, &[PhysAddr(entry.1.data.as_ptr() as u64)]).await;
             };
             let ffi_fut = ffi_future::future::into_ffi_future(fut);
 

@@ -1,12 +1,11 @@
-use std::{boxed::Box, error::KernelError, lock_w_info, println, string::ToString, sync::arc::Arc};
+use std::{boxed::Box, error::KernelError, println, sync::arc::Arc};
 
 use crate::{
     clocks::{ScheduledEvent, schedule_event},
     interrupts::InterruptProcessorState,
     memory::{addresses::VirtAddr, safe_memcpy_from_user},
     proc::{
-        self, NamespaceIds, PROCESS_ID_COUNTER, Pid, ProcNamespaces, ProcessData, SCHEDULER,
-        process_data::CpuStateType,
+        self, NamespaceIds, Pid, ProcNamespaces, ProcessData,
         signal::SignalType,
         syscall::{SyscallCpuState, SyscallHandler, SyscallPack},
     },
@@ -139,20 +138,7 @@ pub fn create_process_from_parts(
         start_ptr,
     );
 
-    let pid = Pid(PROCESS_ID_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
-    let process_data = ProcessData::new(
-        pid,
-        false,
-        name.to_string().into_boxed_str(),
-        CpuStateType::Interrupt(cpu_state),
-        namespaces,
-    );
-
-    let mut scheduler_lock = lock_w_info!(SCHEDULER);
-    let scheduler = unsafe { scheduler_lock.assume_init_mut() };
-    scheduler.accept_new_process(pid, process_data);
-
-    Ok(pid)
+    proc::spawn_process(cpu_state, namespaces, name)
 }
 
 fn exit(args: &SyscallCpuState, proc: &Arc<ProcessData>) {

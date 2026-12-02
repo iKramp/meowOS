@@ -1,8 +1,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::identity_op)]
 
-use crate::memory::addresses::*;
-use core::{array, fmt::Debug, mem::MaybeUninit, ops::DerefMut, sync::atomic::AtomicU32, task::Waker, time::Duration};
+use crate::{acpi::cpu_locals, memory::addresses::*};
+use core::{
+    array, cell::Cell, fmt::Debug, mem::MaybeUninit, ops::DerefMut, sync::atomic::AtomicU32, task::Waker, time::Duration,
+};
 use std::{
     boxed::Box,
     error::KernelError,
@@ -59,7 +61,7 @@ impl LegacyPciDriver for AhciDriver {
         for port in controller.ports.iter() {
             let future = crate::vfs::add_disk(port.clone());
             let ffi_future = ffi_future::future::into_ffi_future(future);
-            block_task(ffi_future);
+            let _ = block_task(ffi_future);
         }
         self.controller = MaybeUninit::new(controller);
         Ok(())
@@ -578,7 +580,7 @@ impl VirtualPort {
 
 #[async_trait::async_trait]
 impl BlockDevice for VirtualPort {
-    async fn read(&self, start_sec_index: usize, sec_count: usize, buffer: &[PhysAddr]) {
+    async fn read(&self, start_sec_index: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError> {
         OPERATIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         assert!(sec_count <= self.sectors as usize);
         let prdt_entries = sec_count.div_ceil(8); //8 sectors in one physical frame
@@ -626,18 +628,20 @@ impl BlockDevice for VirtualPort {
             }
         };
         self.build_command(false, (&cfis).into(), &prdt, read_cmd_index);
-        CommandWaiter {
+        let result = CommandWaiter {
             port: self,
             command_index: read_cmd_index,
+            error: Cell::new(None),
         }
         .await;
 
         self.clean_command(read_cmd_index);
         self.release_command_index(read_cmd_index);
+        result
     }
 
     ///Returns the virtual address of the read data and the command index used
-    async fn write(&self, start_sec_index: usize, sec_count: usize, buffer: &[PhysAddr]) {
+    async fn write(&self, start_sec_index: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError> {
         OPERATIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         assert!(sec_count <= self.sectors as usize);
         let prdt_entries = sec_count.div_ceil(8); //8 sectors in one physical frame
@@ -676,8 +680,6 @@ impl BlockDevice for VirtualPort {
             ..H2DRegisterFis::default()
         };
 
-        println!("created fis");
-
         let write_cmd_index = loop {
             match self.get_command_index() {
                 Some(cmd_index) => break cmd_index,
@@ -687,22 +689,18 @@ impl BlockDevice for VirtualPort {
             }
         };
 
-        println!("got cmd index {}", write_cmd_index);
-
         self.build_command(false, (&cfis).into(), &prdt, write_cmd_index);
 
-        println!("dispatched command");
-
-        CommandWaiter {
+        let result = CommandWaiter {
             port: self,
             command_index: write_cmd_index,
+            error: Cell::new(None),
         }
         .await;
 
         self.clean_command(write_cmd_index);
         self.release_command_index(write_cmd_index);
-
-        println!("released cmd index");
+        result
     }
 }
 
@@ -717,18 +715,34 @@ pub fn get_operations_count() -> u32 {
 struct CommandWaiter<'a> {
     port: &'a VirtualPort,
     command_index: u8,
+    error: Cell<Option<KernelError>>,
 }
 
 impl Future for CommandWaiter<'_> {
-    type Output = ();
+    type Output = Result<(), KernelError>;
 
     fn poll(self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<Self::Output> {
+        let mut locals = cpu_locals::CpuLocals::get_mut();
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::Interrupted {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            self.error.set(Some(kerror_unwrapped!(Interrupted)));
+        }
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::ProcKilled {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            self.error.set(Some(kerror_unwrapped!(ProcKilled)));
+        }
+        drop(locals);
+
         let waker = cx.waker().clone();
         let cmd_index = self.command_index as usize;
         //lock early to prevent interrupt after check but before setting waker
         let mut task_waker_lock = lock_w_info!(self.port.task_wakers[cmd_index]);
         if self.port.is_command_ready(self.command_index) {
-            core::task::Poll::Ready(())
+            if let Some(err) = self.error.take() {
+                core::task::Poll::Ready(Err(err))
+            } else {
+                core::task::Poll::Ready(Ok(()))
+            }
         } else {
             *task_waker_lock.deref_mut() = Some(waker);
             core::task::Poll::Pending

@@ -10,11 +10,13 @@ use std::{
         vec::Vec,
     },
     error::KernelError,
-    format, lock_w_info, r_lock_w_info,
+    format, kerror, lock_w_info, r_lock_w_info,
     sync::{no_int_spinlock::NoIntSpinlock, rw_lock::RWSpinlock},
     time::UsInstant,
     w_lock_w_info,
 };
+
+use crate::acpi::cpu_locals;
 
 pub mod evnet_codes;
 pub mod input_adapter;
@@ -271,6 +273,17 @@ impl Future for AsyncEventReader {
     type Output = Result<InputEvent, KernelError>;
 
     fn poll(self: core::pin::Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<Self::Output> {
+        let mut locals = cpu_locals::CpuLocals::get_mut();
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::Interrupted {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            return Poll::Ready(kerror!(Interrupted));
+        }
+        if locals.async_task_continue_mode == std::ffi_future::TaskContinuationMode::ProcKilled {
+            locals.async_task_continue_mode = std::ffi_future::TaskContinuationMode::Continue;
+            return Poll::Ready(kerror!(ProcKilled));
+        }
+        drop(locals);
+
         let mut inner = lock_w_info!(self.event_buffer);
         let res = inner.consume_event();
         if let Some(res) = res {

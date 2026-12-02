@@ -177,8 +177,9 @@ impl FatFactory {
 
 #[async_trait::async_trait]
 impl FileSystemFactory for FatFactory {
-    async fn mount(&self, partition: MountedPartition) -> Arc<dyn FileSystem + Send> {
-        Arc::new(FatDriver::new(partition).await)
+    async fn mount(&self, partition: MountedPartition) -> Result<Arc<dyn FileSystem + Send>, KernelError> {
+        let fs = FatDriver::new(partition).await?;
+        Ok(Arc::new(fs))
     }
 
     fn uuid(&self) -> Uuid {
@@ -205,9 +206,9 @@ struct FatDriver {
 unsafe impl Sync for FatDriver {}
 
 impl FatDriver {
-    async fn new(partition: MountedPartition) -> Self {
+    async fn new(partition: MountedPartition) -> Result<Self, KernelError> {
         let page = physical_allocator::allocate();
-        partition.read(0, 1, &[page.0]).await;
+        partition.read(0, 1, &[page.0]).await?;
 
         let mut header = MaybeUninit::uninit();
 
@@ -286,7 +287,7 @@ impl FatDriver {
 
             drop(page);
 
-            part
+            Ok(part)
         }
     }
 
@@ -300,12 +301,12 @@ impl FatDriver {
         (sec_num, offset)
     }
 
-    async fn read_sector(&self, sector: u64, cache: &mut PageCache, data: &mut [u8; 512]) {
+    async fn read_sector(&self, sector: u64, cache: &mut PageCache, data: &mut [u8; 512]) -> Result<(), KernelError> {
         let page_virt = VirtAddr::from(cache.page_data.0);
 
         if sector < cache.start_sector || sector - cache.start_sector >= 8 {
             let to_read = sector & !0b111;
-            self.partition.read(to_read as usize, 8, &[cache.page_data.0]).await;
+            self.partition.read(to_read as usize, 8, &[cache.page_data.0]).await?;
             cache.start_sector = to_read;
         }
 
@@ -316,15 +317,16 @@ impl FatDriver {
         unsafe {
             data_dest.copy_from(data_src, 512);
         }
+        Ok(())
     }
 
-    async fn read_fat_entry(&self, entry_index: u32, cache: &mut PageCache, data: &mut [u8; 512]) -> u32 {
+    async fn read_fat_entry(&self, entry_index: u32, cache: &mut PageCache, data: &mut [u8; 512]) -> Result<u32, KernelError> {
         let (sector, offset) = self.get_fat_entry_sec_offset(entry_index);
-        self.read_sector(sector, cache, data).await;
+        self.read_sector(sector, cache, data).await?;
         //my allocator should handle this fine
         debug_assert!(data.as_ptr() as usize % 4 == 0, "data pointer is not aligned to 4 bytes");
         let data_ptr = data.as_ptr() as *const u32;
-        unsafe { data_ptr.byte_add(offset as usize).read() }
+        unsafe { Ok(data_ptr.byte_add(offset as usize).read()) }
     }
 
     fn entry_is_final(entry_val: u32) -> bool {
@@ -342,13 +344,13 @@ impl FatDriver {
         cache: &mut PageCache,
         data: &mut [u8; 512],
         inode_extra_data: Option<&FatInodeExtraData>,
-    ) -> Option<u32> {
+    ) -> Result<Option<u32>, KernelError> {
         let mut curr_cluster = chain_start_disk_cluster;
         for i in 0..chain_follow_count {
-            curr_cluster = self.read_fat_entry(curr_cluster, cache, data).await;
+            curr_cluster = self.read_fat_entry(curr_cluster, cache, data).await?;
             curr_cluster &= 0x0FFFFFFF; //mask to 28 bits, as per FAT32 spec
             if curr_cluster == 0 || Self::entry_is_final(curr_cluster) {
-                return None;
+                return Ok(None);
             }
 
             if !USE_TREE_CACHE {
@@ -366,7 +368,7 @@ impl FatDriver {
             data.set_disk_cluster(curr_cluster as u64);
             inode_extra_data.cluster_tree[cache_chunk as usize].store(data.0, Relaxed);
         }
-        Some(curr_cluster)
+        Ok(Some(curr_cluster))
     }
 
     async fn read_file_sector(
@@ -375,18 +377,22 @@ impl FatDriver {
         file_cluster_start: u32,
         cache: &mut PageCache,
         data: &mut [u8; 512],
-    ) -> Option<u32> {
+    ) -> Result<Option<u32>, KernelError> {
         //cluster
         let nth_cluster = sector / self.header.BPB_SectorsPerCluster as u32;
 
-        let curr_cluster = self
+        let Some(curr_cluster) = self
             .get_disk_cluster_from_file_cluster(nth_cluster, file_cluster_start, 0, cache, data, None)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
 
         let sector_in_cluster = sector as u64 % self.header.BPB_SectorsPerCluster as u64;
         let cluster_start_sector = self.get_sector_from_cluster(curr_cluster);
-        self.read_sector(cluster_start_sector + sector_in_cluster, cache, data).await;
-        Some(curr_cluster)
+        self.read_sector(cluster_start_sector + sector_in_cluster, cache, data)
+            .await?;
+        Ok(Some(curr_cluster))
     }
 
     async fn read_dir_internal(&self, inode_index: InodeIndex) -> Result<Box<[(FatDirEntry, Option<String>)]>, KernelError> {
@@ -402,7 +408,7 @@ impl FatDriver {
             //don't wanna deal with optimization
             let Some(_cluster) = self
                 .read_file_sector(sector_offset, inode_index as u32, &mut page_cache, &mut data)
-                .await
+                .await?
             else {
                 return Ok(buf.into_boxed_slice());
             };
@@ -537,7 +543,7 @@ impl FileSystem for FatDriver {
                 &mut data,
                 Some(inode_extra_data),
             )
-            .await
+            .await?
             .ok_or(kerror_unwrapped!(InternalFSError))?
         };
 
@@ -559,7 +565,7 @@ impl FileSystem for FatDriver {
                         &mut data,
                         Some(inode_extra_data),
                     )
-                    .await
+                    .await?
                 else {
                     total_sectors_read = i;
                     break;
@@ -571,7 +577,7 @@ impl FileSystem for FatDriver {
 
             let curr_disk_sector = self.get_sector_from_cluster(curr_disk_cluster) + sector_in_cluster;
 
-            self.read_sector(curr_disk_sector, &mut page_cache, &mut data).await;
+            self.read_sector(curr_disk_sector, &mut page_cache, &mut data).await?;
 
             let buffer_phys = buffer[i as usize / 8];
             let buffer_virt = VirtAddr::from(buffer_phys);
@@ -647,8 +653,8 @@ impl FileSystem for FatDriver {
         _offset: u64,
         _size: u64,
         _buffer: &[PhysAddr],
-    ) -> Result<(Inode, u64), KernelError> {
-        return kerror!(UnsupportedOperation);
+    ) -> ((Inode, u64), Option<KernelError>) {
+        return ((Inode::empty(), 0), Some(kerror_unwrapped!(UnsupportedOperation)));
     }
     async fn stat(&self, inode: InodeIndex, parent: InodeIndex) -> Result<Inode, KernelError> {
         if inode == self.header.BPB_RootCluster as u64 {
@@ -697,11 +703,15 @@ impl FileSystem for FatDriver {
 
         let size_sectors = entry_to_find.file_size.div_ceil(self.header.BPB_BytesPerSector as u32);
         let size_clusters = size_sectors.div_ceil(self.header.BPB_SectorsPerCluster as u32);
-        let cluster_tree_size = get_cluster_tree_size(size_clusters);
-        let tree_chunk_clusters = size_clusters.div_ceil(cluster_tree_size as u32);
-        let mut cluster_tree_vec = Vec::with_capacity(cluster_tree_size);
-        cluster_tree_vec.resize_with(cluster_tree_size, || AtomicU64::new(0));
-        let cluster_tree = cluster_tree_vec.into_boxed_slice();
+        let (cluster_tree, tree_chunk_clusters) = if size_clusters == 0 {
+            (Box::new([]) as Box<[AtomicU64]>, 0)
+        } else {
+            let cluster_tree_size = get_cluster_tree_size(size_clusters);
+            let tree_chunk_clusters = size_clusters.div_ceil(cluster_tree_size as u32);
+            let mut cluster_tree_vec = Vec::with_capacity(cluster_tree_size);
+            cluster_tree_vec.resize_with(cluster_tree_size, || AtomicU64::new(0));
+            (cluster_tree_vec.into_boxed_slice(), tree_chunk_clusters)
+        };
 
         Ok(Inode {
             index: inode,
@@ -742,8 +752,11 @@ impl FileSystem for FatDriver {
         _type_mode: InodeTypeAndPerms,
         _uid: u16,
         _gid: u16,
-    ) -> Result<(Inode, Inode), KernelError> {
-        return kerror!(UnsupportedOperation);
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        return (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        );
     }
     //returns the new inodes (parent, child). Reaching link count 0 doesn't remove the file yet
     async fn unlink(
@@ -751,8 +764,11 @@ impl FileSystem for FatDriver {
         _parent_inode: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(Inode, Inode), KernelError> {
-        return kerror!(UnsupportedOperation);
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        return (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        );
     }
     //removes the inode and all its data. Link count has to be 0
     async fn remove_inode(&self, _inode: InodeIndex) -> Result<(), KernelError> {
@@ -765,8 +781,11 @@ impl FileSystem for FatDriver {
         _parent_dir: InodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         _name: &str,
-    ) -> Result<(Inode, Inode), KernelError> {
-        return kerror!(UnsupportedOperation);
+    ) -> ((Inode, Inode), Option<KernelError>) {
+        return (
+            (Inode::empty(), Inode::empty()),
+            Some(kerror_unwrapped!(UnsupportedOperation)),
+        );
     }
     async fn truncate(
         &self,

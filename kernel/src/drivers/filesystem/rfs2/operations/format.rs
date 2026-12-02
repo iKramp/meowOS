@@ -27,7 +27,7 @@ impl Rfs2 {
         for i in 0..whole_blocks {
             self.partition
                 .write(i * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-                .await;
+                .await?;
         }
 
         println!("disk cleared");
@@ -42,7 +42,7 @@ impl Rfs2 {
                     BLOCK_SIZE_SECTORS,
                     &[working_block.phys.0],
                 )
-                .await;
+                .await?;
         }
 
         if last_group_blocks > 0 {
@@ -64,7 +64,7 @@ impl Rfs2 {
                     BLOCK_SIZE_SECTORS,
                     &[working_block.phys.0],
                 )
-                .await;
+                .await?;
         }
 
         println!("blocks: {}", whole_blocks);
@@ -93,33 +93,32 @@ impl Rfs2 {
 
             self.partition
                 .read(block * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-                .await;
+                .await?;
 
             working_block.get_as_mut::<[u8; 4096]>()[0] |= 3; //first 2 marked
 
             self.partition
                 .write(block * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-                .await;
+                .await?;
             self.partition
                 .write(
                     (block + 1) * BLOCK_SIZE_SECTORS,
                     BLOCK_SIZE_SECTORS,
                     &[superblock_block.phys.0],
                 )
-                .await;
+                .await?;
         }
-        superblock_block.forget_mem_binding();
 
         //----------initialize first bitmask----------
         working_block.get_as_mut::<[u8; 4096]>()[0] = 0b11111;
-        self.partition.write(0, BLOCK_SIZE_SECTORS, &[working_block.phys.0]).await;
+        self.partition.write(0, BLOCK_SIZE_SECTORS, &[working_block.phys.0]).await?;
 
         //----------initialize inode tree root----------
         let node = working_block.get_as_mut::<BTreeNode>();
         node.initialize_root(ROOT_INODE_INDEX as InodeIndex, 4);
         self.partition
             .write(2 * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-            .await;
+            .await?;
 
         //----------initialize inode bitmask----------
         *working_block.get_as_mut::<[u8; 4096]>() = [0; 4096];
@@ -133,7 +132,7 @@ impl Rfs2 {
         working_block.get_as_mut::<[u8; 4096]>()[0] = byte;
         self.partition
             .write(3 * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-            .await;
+            .await?;
 
         //----------initialize root inode----------
         let inode_info = working_block.get_as_mut::<InodeInfo>();
@@ -153,9 +152,7 @@ impl Rfs2 {
         };
         self.partition
             .write(4 * BLOCK_SIZE_SECTORS, BLOCK_SIZE_SECTORS, &[working_block.phys.0])
-            .await;
-
-        working_block.forget_mem_binding();
+            .await?;
 
         Ok(())
     }

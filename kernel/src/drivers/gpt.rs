@@ -1,6 +1,7 @@
 use crate::memory::addresses::*;
 use std::{
     boxed::Box,
+    error::KernelError,
     lock_w_info, println,
     string::{String, ToString},
     vec::Vec,
@@ -16,11 +17,11 @@ pub struct GPTDriver {}
 
 #[async_trait::async_trait]
 impl PartitionSchemeDriver for GPTDriver {
-    async fn partitions(&self, disk: &dyn BlockDevice) -> Vec<(Uuid, Partition)> {
+    async fn partitions(&self, disk: &dyn BlockDevice) -> Result<Vec<(Uuid, Partition)>, KernelError> {
         println!("GPT partitions");
         let first_lba = physical_allocator::allocate();
 
-        disk.read(1, 1, &[first_lba.0]).await;
+        disk.read(1, 1, &[first_lba.0]).await?;
         let header = unsafe { get_at_addr::<GptHeader, _>(&first_lba) };
 
         assert_eq!(header.signature, *b"EFI PART", "Not a GPT disk");
@@ -34,7 +35,7 @@ impl PartitionSchemeDriver for GPTDriver {
         let physical_addresses = phys_range.get_range().get_addresses().collect::<Vec<_>>();
         let virt_addr = VirtAddr::from(phys_range.0.start);
 
-        disk.read(start_entries, entry_num_lbas, &physical_addresses).await;
+        disk.read(start_entries, entry_num_lbas, &physical_addresses).await?;
 
         let mut partitions = Vec::new();
 
@@ -105,20 +106,20 @@ impl PartitionSchemeDriver for GPTDriver {
         }
 
         println!("Partitions: {:#?}", partitions);
-        partitions
+        Ok(partitions)
     }
 
-    async fn guid(&self, disk: &dyn BlockDevice) -> Uuid {
+    async fn guid(&self, disk: &dyn BlockDevice) -> Result<Uuid, KernelError> {
         let first_lba = physical_allocator::allocate();
-        disk.read(1, 1, &[first_lba.0]).await;
+        disk.read(1, 1, &[first_lba.0]).await?;
         let header = unsafe { get_at_addr::<GptHeader, _>(&first_lba) };
         let guid = header.disk_guid;
-        Uuid::from_fields(
+        Ok(Uuid::from_fields(
             u32::from_le_bytes(guid[0..4].try_into().expect("slice with incorrect length")),
             u16::from_le_bytes(guid[4..6].try_into().expect("slice with incorrect length")),
             u16::from_le_bytes(guid[6..8].try_into().expect("slice with incorrect length")),
             &guid[8..].try_into().expect("slice with incorrect length"),
-        )
+        ))
     }
 }
 

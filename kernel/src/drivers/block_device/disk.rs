@@ -7,9 +7,10 @@ use core::{
     fmt::Debug,
     mem::{ManuallyDrop, forget},
     pin::Pin,
+    ptr::drop_in_place,
     task::{Context, Poll},
 };
-use std::{alloc::boxed::Box, lock_w_info, println, string::String, sync::arc::Arc, vec::Vec};
+use std::{alloc::boxed::Box, error::KernelError, lock_w_info, println, string::String, sync::arc::Arc, vec::Vec};
 
 use uuid::Uuid;
 
@@ -23,15 +24,15 @@ const DO_CACHE_LOGGING: bool = false;
 
 #[async_trait::async_trait]
 pub trait BlockDevice: Debug + Send + Sync {
-    async fn read(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]);
-    async fn write(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]);
+    async fn read(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError>;
+    async fn write(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError>;
 }
 
 #[async_trait::async_trait]
 pub trait PartitionSchemeDriver {
-    async fn guid(&self, disk: &dyn BlockDevice) -> Uuid;
+    async fn guid(&self, disk: &dyn BlockDevice) -> Result<Uuid, KernelError>;
     ///returns a vector of partition guids (not filesystem ids) and partition objects
-    async fn partitions(&self, disk: &dyn BlockDevice) -> Vec<(Uuid, Partition)>;
+    async fn partitions(&self, disk: &dyn BlockDevice) -> Result<Vec<(Uuid, Partition)>, KernelError>;
 }
 
 //Make sure this is ALWAYS send + sync
@@ -56,7 +57,7 @@ impl MountedPartition {
         Self { disk, partition }
     }
 
-    pub async fn read(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) {
+    pub async fn read(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError> {
         assert!(sector + sec_count <= self.partition.size_sectors);
         if USE_CACHE {
             let sector = self.partition.start_sector + sector;
@@ -76,14 +77,15 @@ impl MountedPartition {
                 currently_reading_addr: ManuallyDrop::new(UnsafeCell::new(OwnedPhysAddr(PhysAddr(0)))),
                 currently_reading_fut: UnsafeCell::new(None),
                 destination: buffer,
+                error: Cell::new(None),
             }
-            .await;
+            .await
         } else {
-            self.disk.read(self.partition.start_sector + sector, sec_count, buffer).await;
+            self.disk.read(self.partition.start_sector + sector, sec_count, buffer).await
         }
     }
 
-    pub async fn write(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) {
+    pub async fn write(&self, sector: usize, sec_count: usize, buffer: &[PhysAddr]) -> Result<(), KernelError> {
         assert!(sector + sec_count <= self.partition.size_sectors);
         if USE_CACHE {
             let sector = self.partition.start_sector + sector;
@@ -111,8 +113,9 @@ impl MountedPartition {
                     callback(self.disk.clone());
                 }
             }
+            Ok(())
         } else {
-            self.disk.write(self.partition.start_sector + sector, sec_count, buffer).await;
+            self.disk.write(self.partition.start_sector + sector, sec_count, buffer).await
         }
     }
 }
@@ -123,6 +126,9 @@ pub struct DirEntry {
     pub name: Box<str>,
 }
 
+type CacheReadRetType = Result<(), KernelError>;
+type CacheReadFuture<'a> = Pin<Box<dyn Future<Output = CacheReadRetType> + 'a + Send>>;
+
 pub struct CacheReader<'a> {
     device: Arc<dyn BlockDevice>,
     device_ref: &'a dyn BlockDevice,
@@ -131,12 +137,13 @@ pub struct CacheReader<'a> {
     sec_count: usize,
     read_sectors: Cell<usize>,
     currently_reading_addr: ManuallyDrop<UnsafeCell<OwnedPhysAddr>>,
-    currently_reading_fut: UnsafeCell<Option<Pin<Box<dyn Future<Output = ()> + 'a + Send>>>>,
+    currently_reading_fut: UnsafeCell<Option<CacheReadFuture<'a>>>,
     destination: &'a [PhysAddr],
+    error: Cell<Option<KernelError>>,
 }
 
 impl<'a> Future for CacheReader<'a> {
-    type Output = ();
+    type Output = Result<(), KernelError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
@@ -149,47 +156,25 @@ impl<'a> Future for CacheReader<'a> {
                 };
                 let res = Future::poll(curr_fut.as_mut(), cx);
                 match res {
-                    Poll::Ready(()) => {
+                    Poll::Ready(Ok(())) => {
+                        cache_reader_poll_ready_body(&self);
+                    }
+                    Poll::Ready(Err(e)) if e.code.fs_continue() => {
+                        //non fatal. Complete to keep FS consistency
+                        cache_reader_poll_ready_body(&self);
+                        self.error.set(Some(e));
+                    }
+                    Poll::Ready(Err(e)) => {
                         if DO_CACHE_LOGGING {
                             println!(
-                                "CacheReader: read from disk completed for sector {} (device {:?})",
+                                "CacheReader: read from disk failed for sector {} (device {:?})",
                                 self.sector + self.read_sectors.get(),
                                 self.device_id
                             );
                         }
-                        //read SECTORS_PER_PAGE sectors into currently_reading_addr
-                        let phys_addr = unsafe { *(self.currently_reading_addr.get() as *const PhysAddr) };
-
-                        let mut cache = lock_w_info!(BLOCK_DEVICE_CACHE);
-                        let page_ptr = VirtAddr::from(phys_addr).0 as *const u8;
-                        let page_slice = unsafe { core::slice::from_raw_parts(page_ptr, 4096) };
-                        let chunks: &[[u8; 512]] = page_slice.as_chunks().0;
-
-                        let read_sectors = self.read_sectors.get();
-                        let curr_sector = self.sector + read_sectors;
-
-                        for (i, sec_data) in chunks.iter().enumerate() {
-                            let update_res = cache.update_entry(self.device_id, curr_sector + i, sec_data, true);
-                            if let Some(callback) = update_res {
-                                callback(self.device.clone())
-                            }
-
-                            if read_sectors + i >= self.sec_count {
-                                continue;
-                            }
-
-                            let dest_arr_index = (read_sectors + i) / SECTORS_PER_PAGE;
-                            let offset_in_page = ((read_sectors + i) % SECTORS_PER_PAGE) * 512;
-                            let dest = VirtAddr::from(self.destination[dest_arr_index]).0 + offset_in_page as u64;
-                            let dest = dest as *mut u8;
-                            let src = sec_data.as_ptr();
-                            unsafe { core::ptr::copy(src, dest, 512) };
-                        }
-                        self.read_sectors.set(read_sectors + chunks.len());
-
-                        //last
-                        let owned_addr = OwnedPhysAddr(phys_addr);
-                        drop(owned_addr);
+                        let phys_addr = self.currently_reading_addr.get();
+                        unsafe { drop_in_place(phys_addr) };
+                        return Poll::Ready(Err(e));
                     }
                     Poll::Pending => {
                         if DO_CACHE_LOGGING {
@@ -209,7 +194,8 @@ impl<'a> Future for CacheReader<'a> {
             let to_read_sector = self.sector + read_sectors;
 
             if read_sectors >= self.sec_count {
-                return Poll::Ready(());
+                let res = if let Some(e) = self.error.take() { Err(e) } else { Ok(()) };
+                return Poll::Ready(res);
             }
 
             let mut cache = lock_w_info!(BLOCK_DEVICE_CACHE);
@@ -260,4 +246,47 @@ impl<'a> Future for CacheReader<'a> {
             }
         }
     }
+}
+
+fn cache_reader_poll_ready_body<'a>(fut: &CacheReader<'a>) {
+    if DO_CACHE_LOGGING {
+        println!(
+            "CacheReader: read from disk completed for sector {} (device {:?})",
+            fut.sector + fut.read_sectors.get(),
+            fut.device_id
+        );
+    }
+    //read SECTORS_PER_PAGE sectors into currently_reading_addr
+    let phys_addr = unsafe { *(fut.currently_reading_addr.get() as *const PhysAddr) };
+
+    let mut cache = lock_w_info!(BLOCK_DEVICE_CACHE);
+    let page_ptr = VirtAddr::from(phys_addr).0 as *const u8;
+    let page_slice = unsafe { core::slice::from_raw_parts(page_ptr, 4096) };
+    let chunks: &[[u8; 512]] = page_slice.as_chunks().0;
+
+    let read_sectors = fut.read_sectors.get();
+    let curr_sector = fut.sector + read_sectors;
+
+    for (i, sec_data) in chunks.iter().enumerate() {
+        let update_res = cache.update_entry(fut.device_id, curr_sector + i, sec_data, true);
+        if let Some(callback) = update_res {
+            callback(fut.device.clone())
+        }
+
+        if read_sectors + i >= fut.sec_count {
+            continue;
+        }
+
+        let dest_arr_index = (read_sectors + i) / SECTORS_PER_PAGE;
+        let offset_in_page = ((read_sectors + i) % SECTORS_PER_PAGE) * 512;
+        let dest = VirtAddr::from(fut.destination[dest_arr_index]).0 + offset_in_page as u64;
+        let dest = dest as *mut u8;
+        let src = sec_data.as_ptr();
+        unsafe { core::ptr::copy(src, dest, 512) };
+    }
+    fut.read_sectors.set(read_sectors + chunks.len());
+
+    //last
+    let owned_addr = OwnedPhysAddr(phys_addr);
+    drop(owned_addr);
 }

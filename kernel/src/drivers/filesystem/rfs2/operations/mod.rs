@@ -1,8 +1,8 @@
 use crate::memory::addresses::*;
 use crate::vfs::file::FileHandleExtraData;
 use core::str::{self};
-use std::kerror;
 use std::{boxed::Box, error::KernelError, println, string::ToString, vec::Vec};
+use std::{kerror, kerror_unwrapped};
 
 use super::InodeIndex;
 use crate::vfs::{DeviceId, Inode as VfsInode, InodeExtraData};
@@ -114,6 +114,20 @@ impl InodeInfo {
             stat_change_seconds_since_epoch: inode.stat_change_time,
         }
     }
+
+    fn empty() -> Self {
+        Self {
+            size: 0,
+            levels: 0,
+            type_flags: InodeTypeAndPerms::new_file(0),
+            owner_uid: 0,
+            owner_gid: 0,
+            link_count: 0,
+            creation_seconds_since_epoch: 0,
+            modification_seconds_since_epoch: 0,
+            stat_change_seconds_since_epoch: 0,
+        }
+    }
 }
 
 const _: () = {
@@ -122,8 +136,12 @@ const _: () = {
 
 impl Rfs2 {
     async fn get_file_root_block(&self, inode_index: InodeIndex) -> Result<BlockPtr, KernelError> {
-        let lock = self.inode_lock.lock().await;
-        let Some(block_index) = BTreeNode::find_inode_root(inode_index, self).await else {
+        let (lock, _) = self.inode_lock.lock_continue_on_error().await;
+        let (block_index_res, err) = BTreeNode::find_inode_root(inode_index, self).await;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let Some(block_index) = block_index_res else {
             println!("inode {} not found in tree", inode_index);
             return kerror!(InodeNotPresent);
         };
@@ -131,24 +149,23 @@ impl Rfs2 {
         Ok(block_index)
     }
 
-    async fn get_file_info(&self, file_root: BlockPtr) -> InodeInfo {
+    async fn get_file_info(&self, file_root: BlockPtr) -> (InodeInfo, Option<KernelError>) {
         let working_buffer = WorkingBlock::new();
-        self.partition
+        let res = self
+            .partition
             .read(file_root as usize * BLOCK_SIZE_SECTORS, 1, &[working_buffer.phys.0])
             .await;
         let inode_info = working_buffer.get_as::<InodeInfo>().clone();
-        working_buffer.forget_mem_binding();
-        inode_info
+        (inode_info, res.err())
     }
 
-    async fn set_file_info(&self, file_root: BlockPtr, info: InodeInfo) {
+    async fn set_file_info(&self, file_root: BlockPtr, info: InodeInfo) -> Result<(), KernelError> {
         let mut working_buffer = WorkingBlock::new();
         let inode_info = working_buffer.get_as_mut::<InodeInfo>();
         *inode_info = info;
         self.partition
             .write(file_root as usize * BLOCK_SIZE_SECTORS, 1, &[working_buffer.phys.0])
-            .await;
-        working_buffer.forget_mem_binding();
+            .await
     }
 }
 
@@ -186,13 +203,20 @@ impl FileSystem for Rfs2 {
         }
 
         let lock = self.get_file_lock(inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await?;
 
-        let file_root = self.get_file_root_block(inode as InodeIndex).await?;
+        let file_root_res = self.get_file_root_block(inode as InodeIndex).await;
+        let file_root = match file_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+
         let offset_blocks = offset_bytes / 4096;
-        let res = self.read_locked(file_root, offset_blocks, size_bytes, buffer).await;
+        let res = self.read_locked(file_root, offset_blocks, size_bytes, buffer).await?;
         drop(locked);
-        res.map(|read| (read, FileReadResult::Invalid))
+        Ok((res, FileReadResult::Invalid))
     }
 
     async fn read_dir(
@@ -201,18 +225,25 @@ impl FileSystem for Rfs2 {
         _inode_extra_data: &dyn InodeExtraData,
     ) -> Result<Box<[VfsDirEntry]>, KernelError> {
         let lock = self.get_file_lock(inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await?;
 
-        let file_root = self.get_file_root_block(inode as InodeIndex).await?;
-        let file_info = self.get_file_info(file_root).await;
+        let file_root_res = self.get_file_root_block(inode as InodeIndex).await;
+        let file_root = match file_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+
+        let (file_info, res) = self.get_file_info(file_root).await;
+        if let Some(e) = res {
+            return Err(e);
+        }
         let size_pages = file_info.size.div_ceil(4096);
 
         let buf = physical_allocator::allocate_contiguous(size_pages as u32);
         let buf_vec = buf.get_range().get_addresses().collect::<Vec<_>>();
-        let res = self
-            .read_locked(file_root, 0, file_info.size, &buf_vec)
-            .await
-            .expect("correct arguments ig");
+        let res = self.read_locked(file_root, 0, file_info.size, &buf_vec).await?;
 
         drop(locked);
 
@@ -234,32 +265,51 @@ impl FileSystem for Rfs2 {
         offset_bytes: u64,
         size: u64,
         buffer: &[PhysAddr],
-    ) -> Result<(VfsInode, u64), KernelError> {
+    ) -> ((VfsInode, u64), Option<KernelError>) {
+        let mut error = None;
         if !offset_bytes.is_multiple_of(4096) {
             panic!("non-page-aligned offset not yet supported");
         }
         for phys in buffer {
             if phys.0 % 4096 != 0 {
-                return kerror!(InvalidArgument);
+                return ((VfsInode::empty(), 0), Some(kerror_unwrapped!(InvalidArgument)));
             }
         }
 
         let lock = self.get_file_lock(inode as InodeIndex);
-        let locked = lock.lock();
+        let (locked, err) = lock.lock_continue_on_error().await;
+        handle_error!(oo, err, error, (VfsInode::empty(), 0));
 
-        let file_root = self.get_file_root_block(inode as InodeIndex).await?;
+        let file_root_res = self.get_file_root_block(inode as InodeIndex).await;
+        let file_root = match file_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return ((VfsInode::empty(), 0), Some(e));
+            }
+        };
 
         let offset_blocks = offset_bytes / 4096;
-        let written = self.write_locked(file_root, offset_blocks, size, buffer).await?;
+        let (written, err) = self.write_locked(file_root, offset_blocks, size, buffer).await;
+        handle_error!(err, error, (VfsInode::empty(), 0));
         drop(locked);
 
-        let file_info = self.get_file_info(file_root).await;
-        Ok((file_info.into_vfs(inode as InodeIndex, self), written))
+        let (file_info, err) = self.get_file_info(file_root).await;
+        handle_error!(err, error, (VfsInode::empty(), 0));
+        ((file_info.into_vfs(inode as InodeIndex, self), written), error)
     }
 
     async fn stat(&self, inode: VfsInodeIndex, _parent: VfsInodeIndex) -> Result<VfsInode, KernelError> {
-        let file_root = self.get_file_root_block(inode as InodeIndex).await?;
-        let inode_info = self.get_file_info(file_root).await;
+        let file_root_res = self.get_file_root_block(inode as InodeIndex).await;
+        let file_root = match file_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return Err(e);
+            }
+        };
+        let (inode_info, res) = self.get_file_info(file_root).await;
+        if let Some(e) = res {
+            return Err(e);
+        }
         Ok(inode_info.into_vfs(inode as InodeIndex, self))
     }
 
@@ -270,18 +320,21 @@ impl FileSystem for Rfs2 {
         _inode_extra_data: &dyn InodeExtraData,
     ) -> Result<(), KernelError> {
         let lock = self.get_file_lock(inode_index as InodeIndex);
-        let locked = lock.lock();
+        let (locked, _err) = lock.lock_continue_on_error().await;
 
         let file_root = self.get_file_root_block(inode_index as InodeIndex).await?;
-        let existing_info = self.get_file_info(file_root).await;
+        let (existing_info, res) = self.get_file_info(file_root).await;
+        if let Some(e) = res {
+            return Err(e);
+        }
         let mut new_info = InodeInfo::from_vfs(existing_info, &inode_data);
 
         let since_epoch = std::time::Instant::now().duration_since(std::time::UNIX_EPOCH).as_secs();
         new_info.stat_change_seconds_since_epoch = since_epoch;
 
-        self.set_file_info(file_root, new_info).await;
+        let res = self.set_file_info(file_root, new_info).await;
         drop(locked);
-        Ok(())
+        res
     }
 
     ///returns the new parent inode in the first field and the new inode in the second
@@ -293,12 +346,29 @@ impl FileSystem for Rfs2 {
         type_mode: InodeTypeAndPerms,
         uid: u16,
         gid: u16,
-    ) -> Result<(VfsInode, VfsInode), KernelError> {
-        let new_block = self.allocate_block().await;
-        let new_inode = self.allocate_inode().await;
+    ) -> ((VfsInode, VfsInode), Option<KernelError>) {
+        let mut error = None;
 
-        let inode_lock = self.inode_lock.lock().await;
-        BTreeNode::insert_inode_root(new_inode, new_block, self).await;
+        let (new_block, err) = self.allocate_block().await;
+        if let Some(e) = err {
+            //safe to exit here
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
+        let (new_inode, err) = self.allocate_inode().await;
+        if let Some(mut e) = err {
+            //safe to exit here
+            if let Err(e_) = self.release_block(new_block).await {
+                e = e_;
+            }
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
+
+        //commit point - complete operation (allocations)
+
+        let (inode_lock, err) = self.inode_lock.lock_continue_on_error().await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
+        let (_, err) = BTreeNode::insert_inode_root(new_inode, new_block, self).await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
         drop(inode_lock);
 
         let since_epoch = std::time::Instant::now().duration_since(std::time::UNIX_EPOCH).as_secs();
@@ -314,23 +384,15 @@ impl FileSystem for Rfs2 {
             stat_change_seconds_since_epoch: since_epoch,
         };
 
-        self.set_file_info(new_block, new_inode_info.clone()).await;
+        let err = self.set_file_info(new_block, new_inode_info.clone()).await;
+        handle_error!(ro, err, error, (VfsInode::empty(), VfsInode::empty()));
 
         println!("created new file, linking");
-        let res = self
+        let (res, err) = self
             .link(new_inode as VfsInodeIndex, parent_dir, parent_inode_extra_data, name)
             .await;
-        match res {
-            Err(e) => {
-                self.release_block(new_block).await;
-                self.release_inode(new_inode).await;
-                return Err(e);
-            }
-            Ok((parent_inode, child_inode)) => {
-                println!("linking done successfully");
-                Ok((parent_inode, child_inode))
-            }
-        }
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
+        (res, error)
     }
 
     async fn unlink(
@@ -338,39 +400,81 @@ impl FileSystem for Rfs2 {
         parent_inode: VfsInodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         name: &str,
-    ) -> Result<(VfsInode, VfsInode), KernelError> {
+    ) -> ((VfsInode, VfsInode), Option<KernelError>) {
         if name.len() > 256 {
-            return kerror!(InvalidArgument);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InvalidArgument)),
+            );
         }
         if name.is_empty() {
-            return kerror!(InvalidArgument);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InvalidArgument)),
+            );
         }
 
         let parent_lock = self.get_file_lock(parent_inode as InodeIndex);
-        let parent_locked = parent_lock.lock();
+        let parent_locked = parent_lock.lock().await;
+        if let Err(e) = parent_locked {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
 
-        let (binding, entries) = self.read_direntries(parent_inode).await;
+        // let (binding, entries) = self.read_direntries(parent_inode).await;
+        let read_direntries_res = self.read_direntries(parent_inode).await;
+        let (binding, entries) = match read_direntries_res {
+            Ok((b, e)) => (b, e),
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
+
         let Some(pos) = entries.iter_mut().position(|ent| ent.is_name(name)) else {
             drop(parent_locked);
-            return kerror!(InodeNotPresent);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InvalidArgument)),
+            );
         };
 
         let child_inode = entries[pos].inode;
 
         let child_lock = self.get_file_lock(child_inode);
-        let child_locked = child_lock.lock();
+        let child_locked = child_lock.lock().await;
+        if let Err(e) = child_locked {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
+
+        let parent_root_res = self.get_file_root_block(parent_inode as InodeIndex).await;
+        let parent_root = match parent_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
+        let child_root_res = self.get_file_root_block(child_inode).await;
+        let child_root = match child_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
 
         entries[pos] = entries[entries.len() - 2].clone();
         entries[entries.len() - 2] = entries[entries.len() - 1].clone();
 
-        self.write_direntries(parent_inode, binding.0, entries.len() - 2).await;
+        //commit point - complete operation
+        let mut error = None;
 
-        let parent_root = self.get_file_root_block(parent_inode as InodeIndex).await?;
-        let parent_info = self.get_file_info(parent_root).await;
+        let err = self.write_direntries(parent_inode, binding.0, entries.len() - 2).await;
+        handle_error!(ro, err, error, (VfsInode::empty(), VfsInode::empty()));
+
+        let (parent_info, err) = self.get_file_info(parent_root).await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
         let parent_vfs_inode = parent_info.into_vfs(parent_inode as InodeIndex, self);
 
-        let child_root = self.get_file_root_block(child_inode).await?;
-        let mut child_info = self.get_file_info(child_root).await;
+        let (mut child_info, err) = self.get_file_info(child_root).await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
         child_info.link_count -= 1;
 
         let child_vfs_inode = child_info.into_vfs(child_inode, self);
@@ -378,30 +482,50 @@ impl FileSystem for Rfs2 {
         drop(child_locked);
         drop(parent_locked);
 
-        Ok((parent_vfs_inode, child_vfs_inode))
+        ((parent_vfs_inode, child_vfs_inode), error)
     }
 
     async fn remove_inode(&self, inode: VfsInodeIndex) -> Result<(), KernelError> {
         let lock = self.get_file_lock(inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await?;
 
         let inode_root = self.get_file_root_block(inode as InodeIndex).await?;
-        let inode_info = self.get_file_info(inode_root).await;
+        let (inode_info, err) = self.get_file_info(inode_root).await;
+        if let Some(e) = err {
+            return Err(e);
+        }
 
         if inode_info.link_count > 0 {
             return kerror!(InvalidArgument);
         }
 
-        self.truncate_locked(inode_root, 0).await;
+        //commit point - complete operation
+        let mut error = None;
+        let res = self.truncate_locked(inode_root, 0).await;
+        if let Err(e) = res {
+            let cont = e.code.fs_continue();
+            if !cont {
+                return Err(e);
+            }
+            error = Some(e);
+        }
 
-        let inode_lock = self.inode_lock.lock().await;
-        BTreeNode::remove_key_root(inode as InodeIndex, self).await;
-        self.release_inode(inode as InodeIndex).await;
+        let (inode_lock, err) = self.inode_lock.lock_continue_on_error().await;
+        handle_error!(or, err, error);
+
+        let (_, err) = BTreeNode::remove_key_root(inode as InodeIndex, self).await;
+        handle_error!(or, err, error);
+        let res = self.release_inode(inode as InodeIndex).await;
+        handle_error!(rr, res, error);
         drop(inode_lock);
 
-        self.release_block(inode_root).await;
+        let res = self.release_block(inode_root).await;
+        handle_error!(rr, res, error);
         drop(locked);
 
+        if let Some(e) = error {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -412,31 +536,70 @@ impl FileSystem for Rfs2 {
         parent_inode: VfsInodeIndex,
         _parent_inode_extra_data: &dyn InodeExtraData,
         name: &str,
-    ) -> Result<(VfsInode, VfsInode), KernelError> {
+    ) -> ((VfsInode, VfsInode), Option<KernelError>) {
         if name.len() > 256 {
-            return kerror!(InvalidArgument);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InvalidArgument)),
+            );
         }
         if name.is_empty() {
-            return kerror!(InvalidArgument);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InvalidArgument)),
+            );
         }
 
         let lock = self.get_file_lock(parent_inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await;
+        if let Err(e) = locked {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
         let child_lock = self.get_file_lock(child_inode as InodeIndex);
-        let child_locked = child_lock.lock();
+        let child_locked = child_lock.lock().await;
+        if let Err(e) = child_locked {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
 
         //check if child inode exists
         let inode_lock = self.inode_lock.lock().await;
-        let child_root_res = BTreeNode::find_inode_root(child_inode as InodeIndex, self).await;
+        if let Err(e) = inode_lock {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
+        let (child_root_res, err) = BTreeNode::find_inode_root(child_inode as InodeIndex, self).await;
+        if let Some(e) = err {
+            return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+        }
         drop(inode_lock);
         if child_root_res.is_none() {
-            return kerror!(InodeNotPresent);
+            return (
+                (VfsInode::empty(), VfsInode::empty()),
+                Some(kerror_unwrapped!(InodeNotPresent)),
+            );
         }
 
-        let parent_root = self.get_file_root_block(parent_inode as InodeIndex).await?;
-        let child_root = self.get_file_root_block(child_inode as InodeIndex).await?;
+        let parent_root_res = self.get_file_root_block(parent_inode as InodeIndex).await;
+        let parent_root = match parent_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
+        let child_root_res = self.get_file_root_block(child_inode as InodeIndex).await;
+        let child_root = match child_root_res {
+            Ok(root) => root,
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
 
-        let (binding, entries) = self.read_direntries(parent_root).await;
+        let read_direntries_res = self.read_direntries(parent_inode).await;
+        let (binding, entries) = match read_direntries_res {
+            Ok((b, e)) => (b, e),
+            Err(e) => {
+                return ((VfsInode::empty(), VfsInode::empty()), Some(e));
+            }
+        };
 
         for entry in entries.iter() {
             if entry.inode == 0 {
@@ -445,7 +608,10 @@ impl FileSystem for Rfs2 {
 
             if entry.is_name(name) {
                 drop(locked);
-                return kerror!(InvalidArgument);
+                return (
+                    (VfsInode::empty(), VfsInode::empty()),
+                    Some(kerror_unwrapped!(InvalidArgument)),
+                );
             }
         }
 
@@ -454,20 +620,33 @@ impl FileSystem for Rfs2 {
         last.inode = child_inode as InodeIndex;
         last.set_name(name);
 
-        self.write_direntries(parent_root, binding.0, entries.len()).await;
+        //commit point - complete operation
+        let mut error = None;
 
-        let mut child_info = self.get_file_info(child_root).await;
+        let res = self.write_direntries(parent_root, binding.0, entries.len()).await;
+        if let Err(e) = res {
+            let e = Some(e);
+            handle_error!(e, error, (VfsInode::empty(), VfsInode::empty()));
+        }
+
+        let (mut child_info, err) = self.get_file_info(child_root).await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
         child_info.link_count += 1;
         let new_child_inode = child_info.into_vfs(child_inode as InodeIndex, self);
-        self.set_file_info(child_root, child_info).await;
+        let res = self.set_file_info(child_root, child_info).await;
+        if let Err(e) = res {
+            let e = Some(e);
+            handle_error!(e, error, (VfsInode::empty(), VfsInode::empty()));
+        }
 
-        let parent_info = self.get_file_info(parent_root).await;
+        let (parent_info, err) = self.get_file_info(parent_root).await;
+        handle_error!(err, error, (VfsInode::empty(), VfsInode::empty()));
         let new_parent_inode = parent_info.into_vfs(parent_inode as InodeIndex, self);
 
         drop(locked);
         drop(child_locked);
 
-        Ok((new_parent_inode, new_child_inode))
+        ((new_parent_inode, new_child_inode), error)
     }
 
     async fn truncate(
@@ -478,11 +657,10 @@ impl FileSystem for Rfs2 {
         size: u64,
     ) -> Result<(), KernelError> {
         let lock = self.get_file_lock(inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await?;
 
         let file_root = self.get_file_root_block(inode as InodeIndex).await?;
-        self.truncate_locked(file_root, size as usize).await;
-
+        self.truncate_locked(file_root, size as usize).await?;
         drop(locked);
 
         Ok(())
@@ -504,17 +682,21 @@ impl FileSystem for Rfs2 {
         }
 
         let lock = self.get_file_lock(parent_inode as InodeIndex);
-        let locked = lock.lock();
+        let locked = lock.lock().await?;
 
-        let (binding, entries) = self.read_direntries(parent_inode).await;
+        let read_direntries_res = self.read_direntries(parent_inode).await;
+        let (binding, entries) = match read_direntries_res {
+            Ok((b, e)) => (b, e),
+            Err(e) => {
+                return Err(e);
+            }
+        };
         let Some(entry) = entries.iter_mut().find(|ent| ent.inode == inode as InodeIndex) else {
             drop(locked);
             return kerror!(InodeNotPresent);
         };
         entry.set_name(name);
 
-        self.write_direntries(parent_inode, binding.0, entries.len() - 1).await;
-
-        Ok(())
+        self.write_direntries(parent_inode, binding.0, entries.len() - 1).await
     }
 }
