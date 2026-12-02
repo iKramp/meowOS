@@ -234,7 +234,6 @@ fn send_signal(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
 
     let signal_data = proc::signal::SignalData {
         signal_type: sig,
-        source: proc.pid(),
         fields: Box::new(custom_signal_data),
     };
 

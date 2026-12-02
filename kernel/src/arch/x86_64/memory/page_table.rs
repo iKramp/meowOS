@@ -414,12 +414,24 @@ impl PageTable {
         if !entry.present() {
             if allocate_missing {
                 let new_frame = physical_allocator::allocate();
-                unsafe { memset_at_addr(new_frame.0, 0, 4096) };
+                let new_frame_non_owned = new_frame.0;
+                core::mem::forget(new_frame); //don't deallocate the frame
+                println!(
+                    "Allocated new frame for page table entry at level {}: {:X?}",
+                    current_node_level, new_frame_non_owned.0
+                );
+                unsafe { memset_at_addr(new_frame_non_owned, 0, 4096) };
                 let user_mode = virt_addr.0 < (1 << 48);
-                *entry = PageTableEntry::new(new_frame.0, user_mode, current_node_level);
+                *entry = PageTableEntry::new(new_frame_non_owned, user_mode, current_node_level);
                 entry.set_writeable(true);
                 entry.set_no_execute(false); //permissions on lower levels
-                core::mem::forget(new_frame); //don't deallocate the frame
+                let new_addr = entry.address(current_node_level);
+                if new_addr != new_frame_non_owned {
+                    panic!(
+                        "Failed to set address in page table entry at level {}: expected {:X?}, got {:X?}",
+                        current_node_level, new_frame_non_owned, new_addr.0
+                    );
+                }
             } else {
                 return None;
             }
@@ -431,6 +443,10 @@ impl PageTable {
         }
 
         let lower_table_phys = entry.address(current_node_level);
+        println!(
+            "lower table phys address at level {}: {:X?}",
+            current_node_level, lower_table_phys
+        );
         let new_table = unsafe { get_at_addr::<PageTable, _>(lower_table_phys) };
         let new_node_virt = current_node_virt + (index << (12 + 9 * (current_node_level - 1)));
 

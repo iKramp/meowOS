@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     drivers::keyboard::{self, Key, KeyEvent},
-    proc::kill_process,
+    proc::signal::{self, send_signal},
     shell,
     vfs::adapters,
     vga::vga_text,
@@ -35,13 +35,20 @@ pub fn handle_input(input: Box<[(Key, KeyEvent)]>, modifier_state: &keyboard::Ke
         if res == HandleInputResult::KillProc {
             tty.done_streams.clear();
             tty.input_buffer.clear();
-            drop(tty);
             let shell = lock_w_info!(shell::SHELL_STATE);
-            let pid = shell.get_running_proc();
+            let Some(pid) = shell.get_running_proc() else {
+                continue;
+            };
+            drop(tty);
             drop(shell);
-            if let Some(pid) = pid {
-                kill_process(pid, u64::MAX);
-            }
+            let kill_data = signal::linux_compat::LinSiKillData { pid: 0, uid: 0 };
+            let linux_compat_data = signal::linux_compat::LinSiFields { kill: kill_data };
+            let signal_data = signal::SignalData {
+                signal_type: signal::SignalType::Interrupt,
+                fields: Box::new(linux_compat_data),
+            };
+
+            send_signal(pid, signal_data);
             tty = lock_w_info!(TTY);
         }
     }

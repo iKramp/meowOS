@@ -5,7 +5,6 @@ use crate::memory::VirtualMemoryRangeGrowDirection;
 use crate::memory::VirtualMemoryRangeManagementMode;
 use crate::memory::VirtualMemoryRangePermissions;
 use crate::memory::addresses::VirtAddr;
-use crate::memory::print_mem_mapping;
 use crate::proc::MemoryRangeType;
 use crate::proc::PROCESS_ID_COUNTER;
 use crate::proc::ProcNamespaces;
@@ -204,13 +203,18 @@ pub fn add_stack(mem_namespace: &mut MemoryNamespace, stack_size_pages: u8) -> R
 
     unsafe { *((stack_highest_addr.0 - 0x08) as *mut u64) = 0 };
     unsafe { *((stack_highest_addr.0 - 0x10) as *mut u64) = 0 };
-    println!("added stack mem range");
+    println!(
+        "added stack mem range: start: {:#x?}, end: {:#x?}, size: {:#x?}",
+        free_area.0,
+        stack_highest_addr.0,
+        stack_size_pages as u64 * 0x1000
+    );
     Ok(())
 }
 
 pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Result<(u64, u64), KernelError> {
     let args_count = args.len() as u64;
-    let args_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>() as u64; // +1 for null terminator +8 for table pointer
+    let args_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>() as u64; // +1 for null terminator
     let alignment_padding = (8 - (args_size % 8)) % 8; // padding to align to 8 bytes
     let args_table_size = args_count * 8; // 8 bytes per pointer
     let combined_size = args_size + args_table_size + alignment_padding;
@@ -227,20 +231,44 @@ pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Resul
         memory::VirtualMemoryRangeCapacity::_4KB
     };
 
+    println!(
+        "adding args: count: {}, size: {}, alignment_padding: {}, table_size: {}, combined_size: {}, capacity: {:?}",
+        args_count, args_size, alignment_padding, args_table_size, combined_size, capacity
+    );
+
     let Some(free_area) = mem_namespace.find_hole(capacity) else {
         println!("no free area for args");
         return kerror!(OutOfMemory);
     };
+
+    println!(
+        "found free area for args: start: {:#x?}, end: {:#x?}, size: {:#x?}",
+        free_area.0,
+        free_area.0 + combined_size,
+        combined_size
+    );
 
     let mut permissions = VirtualMemoryRangePermissions(0);
     permissions.set_write(true);
     permissions.set_execute(false);
     let mem_range = VirtualMemoryRange::create(capacity, permissions, VirtualMemoryRangeManagementMode::Manual);
 
+    println!(
+        "adding args mem range: start: {:#x?}, end: {:#x?}, size: {:#x?}",
+        free_area.0,
+        free_area.0 + combined_size,
+        combined_size
+    );
+
     let start_page = 0;
     let end_page = combined_size.div_ceil(0x1000) as u32;
 
     mem_range.allocate_manual_external(start_page..end_page)?;
+
+    println!(
+        "allocated args mem range: start_page: {:#x?}, end_page: {:#x?}, size: {:#x?}",
+        start_page, end_page, combined_size
+    );
 
     let args_start_addr = free_area.0;
     let args_end_addr = args_start_addr + args_size;

@@ -149,7 +149,8 @@ impl MemoryNamespace {
         range_type: MemoryRangeType,
         map_address: VirtAddr,
     ) -> Result<u32, KernelError> {
-        let alignment = 1u64 << (12 + 9 * (range.level() + 1));
+        println!("Adding range {} to namespace {}", name, self.id);
+        let alignment = 1u64 << (12 + 9 * range.level());
 
         if map_address.0 % alignment != 0 {
             #[cfg(debug_assertions)]

@@ -50,7 +50,6 @@ pub fn generate_recv_namespace_signal(source: Pid, target: &ProcessData, namespa
 
     SignalData {
         signal_type: SignalType::ReceivedNamespace,
-        source,
         fields: Box::new(RecvNamespaceSignal { source, namespace_id }),
     }
 }

@@ -6,110 +6,110 @@ use crate::{memory::addresses::VirtAddr, proc::signal::SignalFields};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) union LinSiSigval {
-    sival_int: i32,
-    sival_ptr: VirtAddr,
+pub union LinSiSigval {
+    pub sival_int: i32,
+    pub sival_ptr: VirtAddr,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiKillData {
-    pid: u32,
-    uid: u32,
+pub struct LinSiKillData {
+    pub pid: u32,
+    pub uid: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiTimerData {
-    timer_id: u32,
-    overrun_count: u32,
-    sigval: LinSiSigval,
-    sys_private: u32,
+pub struct LinSiTimerData {
+    pub timer_id: u32,
+    pub overrun_count: u32,
+    pub sigval: LinSiSigval,
+    pub sys_private: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiRtData {
-    pid: u32,
-    uid: u32,
-    sigval: LinSiSigval,
+pub struct LinSiRtData {
+    pub pid: u32,
+    pub uid: u32,
+    pub sigval: LinSiSigval,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigchldData {
-    pid: u32,
-    uid: u32,
-    status: u32,
-    utime: u64,
-    stime: u64,
+pub struct LinSiSigchldData {
+    pub pid: u32,
+    pub uid: u32,
+    pub status: u32,
+    pub utime: u64,
+    pub stime: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigFaultAddrBnd {
-    dummy_bnd: [u8; core::mem::align_of::<*const u8>()],
-    lower_bound: VirtAddr,
-    upper_bound: VirtAddr,
+pub struct LinSiSigFaultAddrBnd {
+    pub dummy_bnd: [u8; core::mem::align_of::<*const u8>()],
+    pub lower_bound: VirtAddr,
+    pub upper_bound: VirtAddr,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigFaultAddrPkey {
-    dummy_pkey: [u8; core::mem::align_of::<*const u8>()],
-    pkey: u32,
+pub struct LinSiSigFaultAddrPkey {
+    pub dummy_pkey: [u8; core::mem::align_of::<*const u8>()],
+    pub pkey: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigFaultPerf {
-    data: u64,
-    type_: u32,
-    flags: u32,
+pub struct LinSiSigFaultPerf {
+    pub data: u64,
+    pub type_: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) union LinSiSigFaultInner {
-    trap_no: i32,
-    addr_lsb: i16,
-    addr_bnd: LinSiSigFaultAddrBnd,
-    addr_pkey: LinSiSigFaultAddrPkey,
-    perf: LinSiSigFaultPerf,
+pub union LinSiSigFaultInner {
+    pub trap_no: i32,
+    pub addr_lsb: i16,
+    pub addr_bnd: LinSiSigFaultAddrBnd,
+    pub addr_pkey: LinSiSigFaultAddrPkey,
+    pub perf: LinSiSigFaultPerf,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigfaultData {
-    addr: VirtAddr,
-    inner: LinSiSigFaultInner,
+pub struct LinSiSigfaultData {
+    pub addr: VirtAddr,
+    pub inner: LinSiSigFaultInner,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigpollData {
-    band: i64,
-    fd: i32,
+pub struct LinSiSigpollData {
+    pub band: i64,
+    pub fd: i32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct LinSiSigsysData {
-    call_addr: VirtAddr,
-    syscall: i32,
-    arch: u32,
+pub struct LinSiSigsysData {
+    pub call_addr: VirtAddr,
+    pub syscall: i32,
+    pub arch: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) union LinSiFields {
-    kill: LinSiKillData,
-    timer: LinSiTimerData,
-    rt: LinSiRtData,
-    sigchld: LinSiSigchldData,
-    sigfault: LinSiSigfaultData,
-    sigpoll: LinSiSigpollData,
-    sigsys: LinSiSigsysData,
+pub union LinSiFields {
+    pub kill: LinSiKillData,
+    pub timer: LinSiTimerData,
+    pub rt: LinSiRtData,
+    pub sigchld: LinSiSigchldData,
+    pub sigfault: LinSiSigfaultData,
+    pub sigpoll: LinSiSigpollData,
+    pub sigsys: LinSiSigsysData,
 }
 
 impl Default for LinSiFields {

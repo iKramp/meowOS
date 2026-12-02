@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod default_handlers;
-mod linux_compat;
+pub mod linux_compat;
 mod recv_namespace_signal;
 
 pub trait SignalFields: core::any::Any + Send + Debug {
@@ -26,7 +26,6 @@ pub trait SignalFields: core::any::Any + Send + Debug {
 #[derive(Debug)]
 pub struct SignalData {
     pub signal_type: SignalType,
-    pub source: Pid,
     pub fields: Box<dyn SignalFields>,
 }
 
@@ -108,6 +107,14 @@ impl Debug for SignalState {
     }
 }
 
+pub fn send_signal(proc_pid: Pid, signal_data: SignalData) -> bool {
+    let Some(proc) = proc::get_proc(proc_pid) else {
+        return false;
+    };
+    proc.send_signal(signal_data);
+    true
+}
+
 impl SignalState {
     pub fn new() -> Self {
         Self {
@@ -162,7 +169,6 @@ impl SignalState {
             let signal_data = self.linux_signal_data[signal_index as usize];
             let signal_data = SignalData {
                 signal_type,
-                source: Pid(0), //linux signals have that in their structure when needed
                 fields: Box::new(signal_data),
             };
             if handler.0 != 0 {

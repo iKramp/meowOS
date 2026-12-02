@@ -80,6 +80,7 @@ fn fopen(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
     let mnt_namespace = namespaces
         .get_namespace::<MountNamespace>(0)
         .expect("default mount namespace must exist");
+    drop(proc_mut);
 
     let file_source: InodeIdentifierChain = if path.starts_with('/') {
         fs_namespace.get_root_chain()

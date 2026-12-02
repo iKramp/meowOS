@@ -88,12 +88,14 @@ impl PageTableEntry {
     //present, writeable, not write-through, not cache disabled, not accessed,
     //not dirty, not huge, not global, no execute, user/supervisor based on argument
     pub fn new(phys_address: PhysAddr, user_mode: bool, level: u8) -> Self {
-        let mut entry = Self((phys_address.0 & 0x_FFF_FFF_FFF_000) | 0b000000011 | (1 << 63));
+        let mut entry = Self(0b000000011 | (1 << 63));
         if user_mode {
             entry.0 |= 4;
         }
 
-        entry.set_caching_strategy(MemoryCachingStrategy::WriteBack, level);
+        entry.set_address(phys_address, level, false);
+
+        entry.set_caching_strategy(MemoryCachingStrategy::WriteBack, level, false);
 
         entry
     }
@@ -113,11 +115,11 @@ impl PageTableEntry {
         self.0 = (self.0 & !MASK) | (address.0 & MASK);
     }
 
-    fn set_pat(&mut self, pat: LiminePat, level: u8) {
+    fn set_pat(&mut self, pat: LiminePat, level: u8, huge: bool) {
         let (pat, pcd, pwt) = pat.to_pat_pcd_pwt();
         self.set_page_cache_disable(pcd);
         self.set_page_write_through(pwt);
-        self.set_pat_bit(level, pat);
+        self.set_pat_bit(level, huge, pat);
     }
 
     fn pat(&self, level: u8) -> LiminePat {
@@ -128,8 +130,8 @@ impl PageTableEntry {
         LiminePat::from_pat_pcd_pwt(pat, pcd, pwt)
     }
 
-    pub fn set_caching_strategy(&mut self, caching: MemoryCachingStrategy, level: u8) {
-        self.set_pat(caching.into(), level);
+    pub fn set_caching_strategy(&mut self, caching: MemoryCachingStrategy, level: u8, huge: bool) {
+        self.set_pat(caching.into(), level, huge);
     }
 
     pub fn caching_strategy(&self, level: u8) -> MemoryCachingStrategy {
@@ -185,7 +187,11 @@ impl PageTableEntry {
         }
     }
 
-    fn set_pat_bit(&mut self, level: u8, pat: bool) {
+    fn set_pat_bit(&mut self, level: u8, huge: bool, pat: bool) {
+        let has_pat = huge || level == 1;
+        if !has_pat {
+            return;
+        }
         match level {
             1 => self.set_bit(7, pat),
             2 => self.set_bit(12, pat),
