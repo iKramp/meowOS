@@ -84,6 +84,7 @@ pub enum SignalType {
 
     //Special signals
     ReceivedNamespace = 64,
+    UserWithData = 65,
 }
 
 pub(super) struct SignalHandlerTable {
@@ -244,7 +245,7 @@ impl SignalState {
         if index < 64 {
             self.pending_linux_signals |= 1 << index;
         } else {
-            if !self.pending_special_signals.push(signal_data) {
+            if self.pending_special_signals.push(signal_data).is_err() {
                 return false; //queue full
             }
         }
@@ -291,6 +292,7 @@ impl TryFrom<usize> for SignalType {
             31 => Ok(SignalType::BadSystemCall),
 
             64 => Ok(SignalType::ReceivedNamespace),
+            65 => Ok(SignalType::UserWithData),
             _ => kerror!(IllegalValue),
         }
     }

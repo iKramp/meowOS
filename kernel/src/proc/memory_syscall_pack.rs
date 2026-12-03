@@ -3,7 +3,7 @@ use std::{boxed::Box, println, sync::arc::Arc};
 use crate::{
     memory::{self, VirtualMemoryRangeManagementMode, addresses::VirtAddr},
     proc::{
-        MemoryNamespace, MemoryRangeType, ProcessData,
+        MemoryNamespace, MemoryRangeType, ProcessData, VirtualMemoryRangePermissions,
         syscall::{self, SyscallCpuState, SyscallHandler},
     },
 };
@@ -16,6 +16,7 @@ pub fn init_mem_syscalls() {
         (set_prot, "set_prot"),
         (mmap, "mmap"),
         (munmap, "munmap"),
+        (clone_region, "clone_region"),
     ];
 
     let mem_syscalls = crate::proc::syscall::SyscallPack::new(Box::new(handlers));
@@ -43,7 +44,7 @@ fn make_region(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
         return;
     };
     let mut start_addr = range_capacity.align_down(VirtAddr(start_addr));
-    let permissions = memory::VirtualMemoryRangePermissions(permissions);
+    let permissions = VirtualMemoryRangePermissions(permissions);
     let Some(region_type) = MemoryRangeType::from_u32(region_type as u32) else {
         proc.set_syscall_return(&[u64::MAX]);
         return;
@@ -74,13 +75,14 @@ fn make_region(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
 
     //------checks passed------
 
-    let virtual_memory_range = memory::VirtualMemoryRange::create(range_capacity, permissions, management_mode);
+    let virtual_memory_range = memory::VirtualMemoryRange::create(range_capacity, management_mode);
 
     let res = memory_namespace.add_mem_range(
         Arc::new(virtual_memory_range),
         region_name.into_boxed_str(),
         region_type,
         start_addr,
+        permissions,
     );
 
     let Ok(res) = res else {
@@ -121,6 +123,8 @@ fn mmap(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
     let region_id = args.get_arg(0) as u32;
     let mut offset = args.get_arg(1);
     let num_pages = args.get_arg(2);
+    let permissions = args.get_arg(3) as u8;
+    let permissions = VirtualMemoryRangePermissions(permissions);
 
     let mutable = proc.get_mutable();
     let namespaces = mutable.get_namespaces();
@@ -135,7 +139,7 @@ fn mmap(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
         memory_namespace.get_shared_range_from_id(region_id)
     };
 
-    let Some((range, base_addr)) = ret else {
+    let Some((range, base_addr, _)) = ret else {
         proc.set_syscall_return(&[u64::MAX]);
         return;
     };
@@ -146,7 +150,7 @@ fn mmap(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
     let pages_start = offset as u32 / 0x1000;
     let pages_end = pages_start + num_pages as u32;
 
-    let ret = range.allocate_manual_external(pages_start..pages_end);
+    let ret = range.allocate_manual_external(pages_start..pages_end, permissions);
     let err_code = if ret.is_ok() { 0 } else { u64::MAX };
     proc.set_syscall_return(&[err_code]);
 }
@@ -170,7 +174,7 @@ fn munmap(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
         memory_namespace.get_shared_range_from_id(region_id)
     };
 
-    let Some((range, base_addr)) = ret else {
+    let Some((range, base_addr, _)) = ret else {
         proc.set_syscall_return(&[u64::MAX]);
         return;
     };
@@ -186,11 +190,12 @@ fn munmap(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
     proc.set_syscall_return(&[err_code]);
 }
 
-fn send_region(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
+fn clone_region(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
     let namespace_id = args.get_namespace_id();
     let region_id = args.get_arg(0) as u32;
     let target_namespace_id = args.get_arg(1);
     let new_region_address = args.get_arg(2);
+    let shared = args.get_arg(3) != 0;
 
     let mutable = proc.get_mutable();
     let namespaces = mutable.get_namespaces();
@@ -203,7 +208,11 @@ fn send_region(args: &SyscallCpuState, proc: &Arc<ProcessData>) {
         return;
     };
 
-    let res = memory_namespace.send_memory_range(region_id, &target_memory_namespace, VirtAddr(new_region_address));
+    let res = if !shared {
+        memory_namespace.send_memory_range(region_id, &target_memory_namespace, VirtAddr(new_region_address))
+    } else {
+        memory_namespace.clone_memory_range(region_id, &target_memory_namespace, VirtAddr(new_region_address))
+    };
     let Ok(new_region_id) = res else {
         proc.set_syscall_return(&[u64::MAX]);
         return;

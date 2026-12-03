@@ -45,47 +45,36 @@ impl<T> RingQueue<T> {
     }
 
     //returns true if data went in
-    pub fn push(&self, data: T) -> bool {
-        let mut state = QueueState(self.state.load(Relaxed));
-
-        let advance_head = loop {
-            let next = (state.advance_head() + 1) % self.capacity as u64;
-            if next == state.tail() {
-                return false;
-            }
-            let new_state = {
-                let mut a = state;
-                a.set_advance_head(next);
-                a
-            };
-            let prev = self.state.compare_exchange(state.0, new_state.0, Relaxed, Relaxed);
-            match prev {
-                Ok(_) => break new_state.0,
-                Err(prev) => state = QueueState(prev),
-            }
-        };
-
-        let data_ptr = self.buffer[advance_head as usize].get();
-        unsafe { data_ptr.write(data) };
-
+    pub fn push(&self, data: T) -> Result<(), T> {
         let mut state = QueueState(self.state.load(Relaxed));
         loop {
-            let previous = (advance_head + self.capacity as u64 - 1) % self.capacity as u64;
-            let expected = {
-                let mut a = state;
-                a.set_head(previous);
-                a
+            // Compute next speculative head
+            let next_head = (state.head() + 1) % self.capacity as u64;
+            if next_head == state.tail() {
+                return Err(data); // Full
+            }
+
+            // Single CAS to advance head
+            let new_state = {
+                let mut s = state;
+                s.set_head(next_head);
+                s
             };
-            let new = {
-                let mut a = state;
-                a.set_head(advance_head);
-                a
-            };
-            let prev = self.state.compare_exchange(expected.0, new.0, Release, Relaxed);
-            match prev {
-                Ok(_) => return true,
-                Err(prev) => state = QueueState(prev),
-            };
+
+            match self.state.compare_exchange(
+                state.0,
+                new_state.0,
+                Release, // Ensures write below is visible to readers
+                Relaxed,
+            ) {
+                Ok(_) => {
+                    // We successfully claimed the slot
+                    let ptr = self.buffer[state.head() as usize].get();
+                    unsafe { ptr.write(data) };
+                    return Ok(());
+                }
+                Err(prev) => state = QueueState(prev), // Retry
+            }
         }
     }
 
@@ -137,7 +126,7 @@ impl<T> RingQueue<T> {
         for i in other_state.tail()..other_state.head() {
             let other_ptr = other.buffer[i as usize].get();
             let res = self.push(unsafe { other_ptr.read() });
-            if !res {
+            if res.is_err() {
                 //can't accept more data. Drop the rest
                 //i was already dropped
                 other_state.set_tail(i + 1);
@@ -154,7 +143,7 @@ impl<T> RingQueue<T> {
     pub fn append_iter(&self, iter: impl IntoIterator<Item = T>) {
         for item in iter {
             let res = self.push(item);
-            if !res {
+            if res.is_err() {
                 return;
             }
         }

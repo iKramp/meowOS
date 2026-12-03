@@ -9,7 +9,7 @@
 | 3 | set_prot | sets permissions for a region |
 | 4 | mmap | maps memory into a region |
 | 5 | munmap | unmaps memory from a region |
-| 6 | send_region | sends a region to another namespace |
+| 7 | clone_region | clones a region into another namespace/address |
 
 
 ## DETAILED SYSCALL DOCUMENTATION
@@ -96,6 +96,7 @@ TODO
 1. u64 region_id - ID of the region to map memory into. -1 can be used to specify a global offset (region will be determined by the address). Otherwise, address is relative to the start of the region
 2. u64 address - starting address to map memory to (must be aligned to page size, otherwise it will be rounded down)
 3. u64 num_pages - number of pages to map
+4. u64 permissions - permissions for the mapped memory (same format as in make_region)
 #### Return Value:
  - On success, returns 0
  - On failure, returns -1
@@ -124,6 +125,7 @@ If region is kernel managed:
 1. u64 region_id - ID of the region to send
 2. u64 target_namespace - namespace to send the region to
 3. u64 new_region_address
+4. bool shared - if true, the region will be shared between the two namespaces. If false, the new region will be a copy
 #### Return Value:
  - On success, returns the ID of the region in the target namespace
  - On failure, returns -1

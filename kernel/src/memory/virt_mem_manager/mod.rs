@@ -9,6 +9,7 @@ use crate::{
         },
     },
     memory::{addresses::*, physical_allocator, virt_mem_manager::allocation_area::AllocationAreaFlags},
+    proc::namespaces::memory_namespace::VirtualMemoryRangePermissions,
 };
 
 mod allocation_area;
@@ -206,6 +207,7 @@ pub fn userspace_unmap(
     Ok(())
 }
 
+//applies protection at lowest level
 pub fn set_prot(
     table_phys: PhysAddr,
     addr_range: Range<VirtAddr>,
@@ -216,6 +218,12 @@ pub fn set_prot(
     assert!((1..=PAGING_LEVELS).contains(&table_level));
     let page_table = unsafe { get_at_addr::<PageTable, _>(table_phys) };
     page_table.set_prot(addr_range, permissions, table_level, table_addr);
+}
+
+pub fn get_prot(table_phys: PhysAddr, addr: VirtAddr, level: u8) -> Option<VirtualMemoryRangePermissions> {
+    assert!((1..=PAGING_LEVELS).contains(&level));
+    let page_table = unsafe { get_at_addr::<PageTable, _>(table_phys) };
+    page_table.get_prot(addr, level)
 }
 
 pub fn get_page_table_entry(virt_addr: VirtAddr, page_tree_root: Option<PhysAddr>) -> Option<&'static mut PageTableEntry> {
@@ -229,7 +237,7 @@ pub fn get_page_table_entry_at_level(
     level: u8,
     allocate_missing: bool,
 ) -> Option<&'static mut PageTableEntry> {
-    assert!((1..=4).contains(&level));
+    assert!((1..=PAGING_LEVELS).contains(&level));
     let page_table = unsafe { get_at_addr::<PageTable, _>(root) };
     page_table.get_page_table_entry(virt_addr, VirtAddr(0), 4, level, allocate_missing)
 }
@@ -284,41 +292,52 @@ pub fn copy_higher_half(existing_tree: PhysAddr, new_tree: PhysAddr) {
     flush_tlb(None);
 }
 
-//final_ is used when a huge page is being mapped
-fn clone_tree(existing_tree: PhysAddr, new_tree: PhysAddr, level: u8, final_: bool) {
-    assert!((0..=4).contains(&level));
+fn clone_tree(existing_tree: PhysAddr, new_tree: PhysAddr, level: u8) {
+    assert!((0..=PAGING_LEVELS).contains(&level));
 
-    if level == 0 || final_ {
-        //not tree, final frame
+    if level == 0 {
+        // Base case: Leaf level (level 0)
         let src_virt = VirtAddr::from(existing_tree);
         let dst_virt = VirtAddr::from(new_tree);
-        let len = PAGE_SIZE_BYTES as usize * (PAGE_TABLE_ENTRIES as usize).pow(level as u32);
-        unsafe { core::ptr::copy_nonoverlapping(src_virt.0 as *const u8, dst_virt.0 as *mut u8, len) };
+        let len = PAGE_SIZE_BYTES as usize;
+        unsafe {
+            core::ptr::copy_nonoverlapping(src_virt.0 as *const u8, dst_virt.0 as *mut u8, len);
+        }
         return;
     }
 
-    unsafe {
-        let existing_page_table = get_at_addr::<PageTable, _>(existing_tree);
-        let new_page_table = get_at_addr::<PageTable, _>(new_tree);
-        for (existing, new) in existing_page_table.entries().zip(new_page_table.entries_mut()) {
-            if !existing.present() {
-                *new = *existing;
-                continue;
-            }
+    let existing_page_table = unsafe { get_at_addr::<PageTable, _>(existing_tree) };
+    let new_page_table = unsafe { get_at_addr::<PageTable, _>(new_tree) };
 
-            let is_huge_page = existing.huge_page(level);
+    for (existing, new) in existing_page_table.entries().zip(new_page_table.entries_mut()) {
+        if !existing.present() {
+            new.0 = existing.0;
+            continue;
+        }
 
-            let frames = if is_huge_page {
-                (PAGE_TABLE_ENTRIES as u64).pow(level as u32 - 1)
-            } else {
-                1
-            };
+        let is_huge = existing.huge_page(level);
 
-            let frames = physical_allocator::allocate_contiguous(frames as u32);
-            clone_tree(existing.address(level), frames.0.start, level - 1, is_huge_page);
-            *new = *existing;
-            new.set_address(frames.0.start, level, is_huge_page);
-            core::mem::forget(frames); //don't deallocate
+        if is_huge {
+            let num_pages = 1u64 << ((level as u64 - 1) * PAGE_LEVEL_BITS as u64);
+            let num_bytes = num_pages * PAGE_SIZE_BYTES as u64;
+            let frames_owned = physical_allocator::allocate_contiguous(num_pages as u32);
+            let frames = frames_owned.0;
+            core::mem::forget(frames_owned);
+
+            let source = VirtAddr::from(existing.address(level));
+            let dest = VirtAddr::from(frames.start);
+            unsafe { core::ptr::copy_nonoverlapping(source.0 as *const u8, dest.0 as *mut u8, num_bytes as usize) };
+
+            new.0 = existing.0;
+            new.set_address(frames.start, level, true);
+        } else {
+            let child_frame_owned = physical_allocator::allocate();
+            let child_frame = child_frame_owned.0;
+            core::mem::forget(child_frame_owned);
+            clone_tree(existing.address(level), child_frame, level - 1);
+
+            new.0 = existing.0;
+            new.set_address(child_frame, level, false);
         }
     }
 }

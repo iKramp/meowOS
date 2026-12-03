@@ -1,3 +1,4 @@
+use bitfield::bitfield;
 use std::{
     boxed::Box,
     error::KernelError,
@@ -7,7 +8,11 @@ use std::{
 };
 
 use crate::{
-    arch::{self, memory::flush_tlb, x86_64::memory::page_table_entry::PageTableEntry},
+    arch::{
+        self,
+        memory::{PAGING_LEVELS, flush_tlb},
+        x86_64::memory::page_table_entry::PageTableEntry,
+    },
     memory::{self, VirtualMemoryRange, VirtualMemoryRangeCapacity, addresses::*, physical_allocator, print_mem_mapping},
     proc::namespaces::ProcNamespace,
 };
@@ -34,6 +39,13 @@ impl MemoryRangeType {
     }
 }
 
+bitfield! {
+    pub struct VirtualMemoryRangePermissions(u8);
+    impl Debug;
+    pub write, set_write: 0;
+    pub execute, set_execute: 1;
+}
+
 #[derive(Debug)]
 pub(in crate::proc) struct OwnedVirtualMemoryRange {
     pub shared_range: Arc<VirtualMemoryRange>,
@@ -42,6 +54,8 @@ pub(in crate::proc) struct OwnedVirtualMemoryRange {
     pub range_type: MemoryRangeType,
     pub map_address: VirtAddr,
     pub range_id: u32,
+    //"top level" permissions. For manual mapping, lower permissions may restrict further
+    perms: VirtualMemoryRangePermissions,
 }
 
 #[derive(Debug)]
@@ -75,29 +89,24 @@ impl ProcNamespace for MemoryNamespace {
     }
 
     fn create_from(id: u64, other: &Self) -> Result<MemoryNamespace, KernelError> {
-        let new_root = get_new_tree_root();
-
-        let new_namespace = Self {
-            id,
-            page_tree_root: new_root,
-            dynamic_data: NoIntSpinlock::new(MemoryNamespaceDynamicData {
-                memory_ranges: Vec::new(),
-                range_counter: 1,
-            }),
-        };
+        let new_namespace = MemoryNamespace::new_empty(id);
 
         //other threads can't allocate/deallocate
         let other_dynamic = lock_w_info!(other.dynamic_data);
 
+        let other_root = other.page_tree_root;
+        print_mem_mapping(Some((other_root, PAGING_LEVELS as u64)));
+
         for range in other_dynamic.memory_ranges.iter() {
-            println!("Copying range {} to new namespace\nold_tree:", range.name);
-
-            print_mem_mapping(Some((range.shared_range.node_addr(), range.shared_range.level() as u64)));
             let new_shared = VirtualMemoryRange::clone_from(&range.shared_range);
-            println!("new tree:");
-            print_mem_mapping(Some((new_shared.node_addr(), new_shared.level() as u64)));
 
-            let res = new_namespace.add_mem_range(Arc::new(new_shared), range.name.clone(), range.range_type, range.map_address);
+            let res = new_namespace.add_mem_range(
+                Arc::new(new_shared),
+                range.name.clone(),
+                range.range_type,
+                range.map_address,
+                range.perms,
+            );
             res?;
         }
 
@@ -107,13 +116,6 @@ impl ProcNamespace for MemoryNamespace {
             assert_eq!(new_dynamic.memory_ranges.len(), other_dynamic.memory_ranges.len());
             assert_eq!(new_dynamic.range_counter, other_dynamic.range_counter);
         }
-
-        // copy_higher_half(other.page_tree_root, new_namespace.page_tree_root);
-        //
-        println!("memory_namespace::create_from\noriginal_tree:");
-        print_mem_mapping(Some((other.page_tree_root, 4)));
-        println!("new_tree:");
-        print_mem_mapping(Some((new_root, 4)));
 
         Ok(new_namespace)
     }
@@ -127,6 +129,9 @@ impl MemoryNamespace {
     //same as ProcNamespace::create_empty but doesn't need to be called on a namespace instance
     pub fn new_empty(id: u64) -> Self {
         let page_tree_root = get_new_tree_root();
+        let existing_page_tree_root = arch::memory::current_root();
+        memory::copy_higher_half(existing_page_tree_root, page_tree_root);
+
         Self {
             id,
             page_tree_root,
@@ -148,6 +153,7 @@ impl MemoryNamespace {
         name: Box<str>,
         range_type: MemoryRangeType,
         map_address: VirtAddr,
+        permissions: VirtualMemoryRangePermissions,
     ) -> Result<u32, KernelError> {
         println!("Adding range {} to namespace {}", name, self.id);
         let alignment = 1u64 << (12 + 9 * range.level());
@@ -202,6 +208,7 @@ impl MemoryNamespace {
             range_type,
             map_address,
             range_id: counter,
+            perms: permissions,
         });
         dynamic.range_counter += 1;
         Ok(counter)
@@ -224,7 +231,29 @@ impl MemoryNamespace {
             range_info.name.clone(),
             range_info.range_type,
             new_map_address,
+            range_info.perms,
         )?;
+        Ok(new_range_id)
+    }
+
+    pub fn clone_memory_range(
+        &self,
+        range_id: u32,
+        target_namespace: &MemoryNamespace,
+        new_map_address: VirtAddr,
+    ) -> Result<u32, KernelError> {
+        let dynamic = lock_w_info!(self.dynamic_data);
+        let range_info = dynamic
+            .memory_ranges
+            .iter()
+            .find(|r| r.range_id == range_id)
+            .ok_or(kerror_unwrapped!(NoEntry))?;
+        let new_range = VirtualMemoryRange::clone_from(&range_info.shared_range);
+        let name = range_info.name.clone();
+        let range_type = range_info.range_type;
+        let permissions = range_info.perms;
+        drop(dynamic); //drop before adding in case we're adding to the same namespace
+        let new_range_id = target_namespace.add_mem_range(Arc::new(new_range), name, range_type, new_map_address, permissions)?;
         Ok(new_range_id)
     }
 
@@ -322,20 +351,26 @@ impl MemoryNamespace {
     }
 
     //returns (range, base address)
-    pub fn get_shared_range_from_address(&self, addr: VirtAddr) -> Option<(Arc<VirtualMemoryRange>, VirtAddr)> {
+    pub fn get_shared_range_from_address(
+        &self,
+        addr: VirtAddr,
+    ) -> Option<(Arc<VirtualMemoryRange>, VirtAddr, VirtualMemoryRangePermissions)> {
         for range in lock_w_info!(self.dynamic_data).memory_ranges.iter() {
             let r_range = range.shared_range.reserved_range(range.map_address);
             if r_range.start <= addr && addr < r_range.end {
-                return Some((range.shared_range.clone(), range.map_address));
+                return Some((range.shared_range.clone(), range.map_address, range.perms));
             }
         }
         None
     }
 
-    pub fn get_shared_range_from_id(&self, id: u32) -> Option<(Arc<VirtualMemoryRange>, VirtAddr)> {
+    pub fn get_shared_range_from_id(
+        &self,
+        id: u32,
+    ) -> Option<(Arc<VirtualMemoryRange>, VirtAddr, VirtualMemoryRangePermissions)> {
         for range in lock_w_info!(self.dynamic_data).memory_ranges.iter() {
             if range.range_id == id {
-                return Some((range.shared_range.clone(), range.map_address));
+                return Some((range.shared_range.clone(), range.map_address, range.perms));
             }
         }
         None
@@ -347,40 +382,21 @@ impl MemoryNamespace {
         if !user_mode {
             return false;
         }
-        let Some((range, base_addr)) = self.get_shared_range_from_address(addr) else {
+        let Some((range, base_addr, perms)) = self.get_shared_range_from_address(addr) else {
             return false;
         };
-        if !range.permissions().write() && write {
+
+        if range.is_manually_managed() {
             return false;
         }
-        if !range.permissions().execute() && instruction_fetch {
+
+        if !perms.write() && write {
+            return false;
+        }
+        if !perms.execute() && instruction_fetch {
             return false;
         }
 
-        #[cfg(debug_assertions)]
-        'dbg_scope: {
-            // if get_page_table_entry(addr, None).is_some() {
-            //     panic!("page fault in userspace with mapped page, user only tried reading")
-            // }
-            let entry = memory::get_page_table_entry(addr, None);
-            let Some(entry) = entry else {
-                break 'dbg_scope;
-            };
-            if !entry.present() {
-                break 'dbg_scope;
-            }
-
-            if entry.writeable() != range.permissions().write() {
-                panic!("page fault in userspace with mapped page, writeable mismatch");
-            }
-            if entry.executable() != range.permissions().execute() {
-                panic!("page fault in userspace with mapped page, executable mismatch");
-            }
-
-            panic!("Page fault at mapped userspace address, write/execute align with both region and page entry permissions")
-        }
-
-        //unmapped page
         range.expand_to_address(base_addr, addr, 1).is_ok()
     }
 }
@@ -394,6 +410,6 @@ impl MemoryNamespaceDynamicData {
 impl Drop for MemoryNamespace {
     fn drop(&mut self) {
         self.remove_all_mem_ranges();
-        memory::delete_page_table(self.page_tree_root, 4, false);
+        OwnedPhysAddr(self.page_tree_root); //drop root
     }
 }

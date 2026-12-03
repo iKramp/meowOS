@@ -107,6 +107,20 @@ pub(super) fn reserve_low() -> OwnedPhysAddr {
 
 impl BuddyAllocator {
     fn deallocate_frame(&mut self, addr: PhysAddr) {
+        // Calculate leaf index for this physical page
+        let leaf_index = (addr.0 >> 12) + (self.binary_tree_size / 2);
+        let is_allocated = self.get_at_index(leaf_index);
+
+        debug_assert!(
+            is_allocated,
+            "Double free detected! Attempted to deallocate frame {:x}, but it's already free.",
+            addr.0
+        );
+
+        if !is_allocated {
+            return;
+        }
+
         self.mark_addr(addr, false);
         self.allocated_pages -= 1;
     }

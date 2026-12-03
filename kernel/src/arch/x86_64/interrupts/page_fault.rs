@@ -141,6 +141,7 @@ fn user_page_fault(
         cpu_data,
         cpu_data.interrupt_frame.rip,
     );
+    drop(proc_mut);
 
     kill_process(proc_data.pid(), 0xDEAD);
     InterruptReturnType::ForceReschedule

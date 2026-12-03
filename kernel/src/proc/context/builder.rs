@@ -1,10 +1,12 @@
 use crate::arch;
+use crate::arch::memory::current_root;
+use crate::arch::memory::flush_tlb;
 use crate::interrupts::InterruptProcessorState;
 use crate::memory::VirtualMemoryRange;
 use crate::memory::VirtualMemoryRangeGrowDirection;
 use crate::memory::VirtualMemoryRangeManagementMode;
-use crate::memory::VirtualMemoryRangePermissions;
 use crate::memory::addresses::VirtAddr;
+use crate::memory::get_page_table_entry_at_level;
 use crate::proc::MemoryRangeType;
 use crate::proc::PROCESS_ID_COUNTER;
 use crate::proc::ProcNamespaces;
@@ -12,6 +14,7 @@ use crate::proc::ProcessData;
 use crate::proc::SCHEDULER;
 use crate::proc::SyscallNamespace;
 use crate::proc::TimeNamespace;
+use crate::proc::VirtualMemoryRangePermissions;
 use crate::proc::namespaces;
 use crate::proc::namespaces::MemoryNamespace;
 use crate::proc::namespaces::OpenFileNamespace;
@@ -82,12 +85,13 @@ pub fn build_initialized_memory_namespace(
     context: &ContextInfo,
     mem_namespace: MemoryNamespace,
 ) -> Result<MemoryNamespace, KernelError> {
-    let mut perms = VirtualMemoryRangePermissions(0); //allow writing
+    //"manual" region, top level permission allows all
+    let mut perms = VirtualMemoryRangePermissions(0);
     perms.set_write(true);
+    perms.set_execute(true);
 
     let proc_mem_range = VirtualMemoryRange::create(
         memory::VirtualMemoryRangeCapacity::_05TB,
-        perms,
         VirtualMemoryRangeManagementMode::Manual,
     );
     let proc_mem_range_bounds = proc_mem_range.reserved_range(VirtAddr(0));
@@ -108,7 +112,7 @@ pub fn build_initialized_memory_namespace(
         let page_start = start.0 / 0x1000;
         let page_end = end.0 / 0x1000;
 
-        proc_mem_range.allocate_manual_external(page_start as u32..page_end as u32)?;
+        proc_mem_range.allocate_manual_external(page_start as u32..page_end as u32, perms)?;
     }
 
     let mem_range = Arc::new(proc_mem_range);
@@ -119,6 +123,7 @@ pub fn build_initialized_memory_namespace(
             context.path().to_string().into_boxed_str(),
             MemoryRangeType::Code,
             VirtAddr(0),
+            perms,
         )
         .expect("mapping process memory failed");
 
@@ -130,8 +135,6 @@ pub fn build_initialized_memory_namespace(
             core::ptr::copy_nonoverlapping(src_ptr, dest_ptr, len);
         }
     }
-
-    //TODO: this fucks up permissions per range, fix
 
     //set prot
     for region in context.mem_regions().iter() {
@@ -188,7 +191,6 @@ pub fn add_stack(mem_namespace: &mut MemoryNamespace, stack_size_pages: u8) -> R
     permissions.set_execute(false);
     let mem_range = VirtualMemoryRange::create(
         memory::VirtualMemoryRangeCapacity::_1GB,
-        permissions,
         VirtualMemoryRangeManagementMode::Managed(VirtualMemoryRangeGrowDirection::Down),
     );
     mem_range.expand_to(stack_size_pages as u32).expect("adding stack failed");
@@ -199,6 +201,7 @@ pub fn add_stack(mem_namespace: &mut MemoryNamespace, stack_size_pages: u8) -> R
         "[stack]".to_string().into_boxed_str(),
         crate::proc::MemoryRangeType::Stack,
         free_area,
+        permissions,
     )?;
 
     unsafe { *((stack_highest_addr.0 - 0x08) as *mut u64) = 0 };
@@ -251,7 +254,7 @@ pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Resul
     let mut permissions = VirtualMemoryRangePermissions(0);
     permissions.set_write(true);
     permissions.set_execute(false);
-    let mem_range = VirtualMemoryRange::create(capacity, permissions, VirtualMemoryRangeManagementMode::Manual);
+    let mem_range = VirtualMemoryRange::create(capacity, VirtualMemoryRangeManagementMode::Manual);
 
     println!(
         "adding args mem range: start: {:#x?}, end: {:#x?}, size: {:#x?}",
@@ -263,7 +266,7 @@ pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Resul
     let start_page = 0;
     let end_page = combined_size.div_ceil(0x1000) as u32;
 
-    mem_range.allocate_manual_external(start_page..end_page)?;
+    mem_range.allocate_manual_external(start_page..end_page, permissions)?;
 
     println!(
         "allocated args mem range: start_page: {:#x?}, end_page: {:#x?}, size: {:#x?}",
@@ -278,6 +281,7 @@ pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Resul
         "[args]".to_string().into_boxed_str(),
         crate::proc::MemoryRangeType::StaticData,
         free_area,
+        permissions,
     )?;
 
     println!(
@@ -306,15 +310,16 @@ pub fn add_args(args: &[Box<str>], mem_namespace: &mut MemoryNamespace) -> Resul
         }
     }
 
+    let Some(entry) = get_page_table_entry_at_level(current_root(), free_area, capacity.into_level() + 1, false) else {
+        println!("failed to get page table entry for args");
+        return kerror!(OutOfMemory);
+    };
+    entry.set_writeable(false);
+    flush_tlb(Some(free_area));
+
     Ok((args_count, table_start_addr))
 }
 
 pub fn build_empty_memory_namespace() -> MemoryNamespace {
-    let namespace = MemoryNamespace::new_empty(crate::proc::get_namespace_id());
-
-    let new_page_tree_root = namespace.page_tree_root();
-    let existing_page_tree_root = arch::memory::current_root();
-    memory::copy_higher_half(existing_page_tree_root, new_page_tree_root);
-
-    namespace
+    MemoryNamespace::new_empty(crate::proc::get_namespace_id())
 }

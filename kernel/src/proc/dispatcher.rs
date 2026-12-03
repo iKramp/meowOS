@@ -6,7 +6,7 @@ use crate::{
     arch::{self, memory::VIRTUAL_ADDRESS_BITS},
     clocks::{ScheduledEvent, schedule_event},
     interrupts::{InterruptProcessorState, disable_interrupts, return_interrupted},
-    memory::addresses::VirtAddr,
+    memory::{self, addresses::VirtAddr},
     proc::{MemoryNamespace, signal::SignalData},
 };
 
@@ -46,6 +46,7 @@ pub(super) fn dispatch(new_proc: Arc<ProcessData>) -> ! {
             new_proc.pid().0,
             new_page_tree.0
         );
+
         arch::memory::set_page_tree_root(new_page_tree);
 
         //schedule preemption
@@ -86,6 +87,11 @@ pub(super) fn dispatch_signal(new_proc: Arc<ProcessData>, signal_handler: VirtAd
     let user_context;
     {
         let new_page_tree = new_proc.page_tree();
+        println!(
+            "Dispatching to signal handler for process {} with page tree {:x}",
+            new_proc.pid().0,
+            new_page_tree.0
+        );
         arch::memory::set_page_tree_root(new_page_tree);
 
         let scheduled_event = ScheduledEvent {

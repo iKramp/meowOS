@@ -1,10 +1,10 @@
-use bitfield::bitfield;
 use core::{ops::Range, sync::atomic::AtomicU32};
 use std::{error::KernelError, kerror, lock_w_info, sync::no_int_spinlock::NoIntSpinlock};
 
 use crate::{
     arch::{memory::flush_tlb, x86_64::memory::page_table::PageTable},
     memory::{self, addresses::*, physical_allocator, virt_mem_manager::clone_tree},
+    proc::namespaces::memory_namespace::VirtualMemoryRangePermissions,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -60,13 +60,6 @@ impl VirtualMemoryRangeCapacity {
     }
 }
 
-bitfield! {
-    pub struct VirtualMemoryRangePermissions(u8);
-    impl Debug;
-    pub write, set_write: 0;
-    pub execute, set_execute: 1;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualMemoryRangeManagementMode {
     Managed(VirtualMemoryRangeGrowDirection),
@@ -83,8 +76,7 @@ pub enum VirtualMemoryRangeGrowDirection {
 pub struct VirtualMemoryRange {
     virt_tree_node: PhysAddr,
     virt_tree_level: u8, //0 means just 1 page, 1 means page tree node with allocated pages below
-    mem_range_type: VirtualMemoryRangeManagementMode,
-    perms: VirtualMemoryRangePermissions,
+    mem_range_mode: VirtualMemoryRangeManagementMode,
     allocated_pages: AtomicU32,
     alloc_lock: NoIntSpinlock<()>,
 }
@@ -101,7 +93,7 @@ impl VirtualMemoryRange {
     /// Returns the currently mapped range of a kernel managed region
     pub fn current_range(&self, start_addr: VirtAddr) -> Result<Range<VirtAddr>, KernelError> {
         let current_pages = self.current_size_pages();
-        match self.mem_range_type {
+        match self.mem_range_mode {
             VirtualMemoryRangeManagementMode::Managed(grow_direction) => {
                 let range = match grow_direction {
                     VirtualMemoryRangeGrowDirection::Up => start_addr..(start_addr + current_pages as u64 * 4096),
@@ -114,6 +106,10 @@ impl VirtualMemoryRange {
             }
             VirtualMemoryRangeManagementMode::Manual => kerror!(InvalidOperation),
         }
+    }
+
+    pub fn is_manually_managed(&self) -> bool {
+        self.mem_range_mode == VirtualMemoryRangeManagementMode::Manual
     }
 
     fn set_current_size_pages(&self, new_size: u32) {
@@ -132,15 +128,7 @@ impl VirtualMemoryRange {
         self.virt_tree_node
     }
 
-    pub fn permissions(&self) -> VirtualMemoryRangePermissions {
-        self.perms
-    }
-
-    pub fn create(
-        capacity: VirtualMemoryRangeCapacity,
-        perms: VirtualMemoryRangePermissions,
-        mem_range_management_mode: VirtualMemoryRangeManagementMode,
-    ) -> Self {
+    pub fn create(capacity: VirtualMemoryRangeCapacity, mem_range_management_mode: VirtualMemoryRangeManagementMode) -> Self {
         let owned_table_addr = physical_allocator::allocate();
         let table_addr = owned_table_addr.0;
         core::mem::forget(owned_table_addr); // Deallocation handled by drop impl
@@ -151,8 +139,7 @@ impl VirtualMemoryRange {
             virt_tree_node: table_addr,
             virt_tree_level: capacity.into_level(),
             allocated_pages: AtomicU32::new(0),
-            perms,
-            mem_range_type: mem_range_management_mode,
+            mem_range_mode: mem_range_management_mode,
             alloc_lock: NoIntSpinlock::new(()),
         }
     }
@@ -167,15 +154,14 @@ impl VirtualMemoryRange {
 
         let level = self.level();
         let existing_phys = self.node_addr();
-        clone_tree(existing_phys, table_addr, level, false);
+        clone_tree(existing_phys, table_addr, level);
         flush_tlb(None);
 
         Self {
             virt_tree_node: table_addr,
             virt_tree_level: level,
             allocated_pages: AtomicU32::new(self.current_size_pages()),
-            perms: self.permissions(),
-            mem_range_type: self.mem_range_type,
+            mem_range_mode: self.mem_range_mode,
             alloc_lock: NoIntSpinlock::new(()),
         }
     }
@@ -187,7 +173,7 @@ impl VirtualMemoryRange {
     }
 
     pub fn expand_to(&self, n_pages: u32) -> Result<(), KernelError> {
-        let VirtualMemoryRangeManagementMode::Managed(grow_direction) = self.mem_range_type else {
+        let VirtualMemoryRangeManagementMode::Managed(grow_direction) = self.mem_range_mode else {
             return kerror!(InvalidOperation);
         };
         if n_pages > self.max_size().pages() {
@@ -206,7 +192,7 @@ impl VirtualMemoryRange {
             new_start..start
         };
 
-        self.allocate_manual(range)?;
+        self.allocate_manual(range, *VirtualMemoryRangePermissions(0).set_execute(true).set_write(true))?;
         Ok(())
     }
 
@@ -247,7 +233,7 @@ impl VirtualMemoryRange {
     }
 
     pub fn shrink_to(&self, n_pages: u32) -> Result<(), KernelError> {
-        let VirtualMemoryRangeManagementMode::Managed(grow_direction) = self.mem_range_type else {
+        let VirtualMemoryRangeManagementMode::Managed(grow_direction) = self.mem_range_mode else {
             return kerror!(InvalidOperation);
         };
 
@@ -263,20 +249,24 @@ impl VirtualMemoryRange {
         self.free_manual(range)
     }
 
-    pub fn allocate_manual_external(&self, pages_to_map: Range<u32>) -> Result<(), KernelError> {
-        if self.mem_range_type != VirtualMemoryRangeManagementMode::Manual {
+    pub fn allocate_manual_external(
+        &self,
+        pages_to_map: Range<u32>,
+        permissions: VirtualMemoryRangePermissions,
+    ) -> Result<(), KernelError> {
+        if self.mem_range_mode != VirtualMemoryRangeManagementMode::Manual {
             return kerror!(InvalidOperation);
         }
-        self.allocate_manual(pages_to_map)?;
+        self.allocate_manual(pages_to_map, permissions)?;
         Ok(())
     }
 
-    fn allocate_manual(&self, pages_to_map: Range<u32>) -> Result<(), KernelError> {
+    fn allocate_manual(&self, pages_to_map: Range<u32>, permissions: VirtualMemoryRangePermissions) -> Result<(), KernelError> {
         let alloc_lock = lock_w_info!(self.alloc_lock);
         let newly_allocated_pages = pages_to_map.end - pages_to_map.start;
         let current_allocated = self.current_size_pages();
 
-        memory::userspace_map(pages_to_map, self.perms, self.virt_tree_node, self.virt_tree_level, 0)?;
+        memory::userspace_map(pages_to_map, permissions, self.virt_tree_node, self.virt_tree_level, 0)?;
 
         self.set_current_size_pages(current_allocated.saturating_add(newly_allocated_pages));
 
@@ -285,7 +275,7 @@ impl VirtualMemoryRange {
     }
 
     pub fn free_manual_external(&self, pages_to_free: Range<u32>) -> Result<(), KernelError> {
-        if self.mem_range_type != VirtualMemoryRangeManagementMode::Manual {
+        if self.mem_range_mode != VirtualMemoryRangeManagementMode::Manual {
             return kerror!(InvalidOperation);
         }
         self.free_manual(pages_to_free)?;

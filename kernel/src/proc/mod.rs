@@ -40,7 +40,7 @@ pub use scheduler::{release_current_proc, save_cpu_state};
 
 static SCHEDULER: NoIntSpinlock<MaybeUninit<Scheduler>> = NoIntSpinlock::new(MaybeUninit::uninit());
 
-static PROCESS_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
+static PROCESS_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 //0 is default
 static NAMESPACE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);

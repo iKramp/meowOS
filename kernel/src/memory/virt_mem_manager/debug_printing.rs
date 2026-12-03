@@ -32,10 +32,6 @@ fn print_range(
     perm_user: bool,
     perm_exec: bool,
 ) -> Option<MapRange> {
-    println!(
-        "Printing range for table at virtual address: {:#x?}, level {}, perm_write: {}, perm_user: {}, perm_exec: {}",
-        self_virt_addr, level, perm_write, perm_user, perm_exec
-    );
     for entry in table.entries() {
         if !entry.present() {
             if let Some(range) = &current_range {
@@ -52,12 +48,17 @@ fn print_range(
                 let entry_user = perm_user && entry.user_accessible();
                 let entry_exec = perm_exec && entry.executable();
 
+                #[cfg(feature = "log_physical_for_page_printing")]
+                let phys_no_match = curr_range.phys.0 + curr_range.len != entry.address(level as u8).0
+                    && curr_range.phys.0.saturating_sub(0x1000) != entry.address(level as u8).0;
+                #[cfg(not(feature = "log_physical_for_page_printing"))]
+                let phys_no_match = false;
+
                 if curr_range.pat != entry.caching_strategy(level as u8)
                     || curr_range.write != entry_write
-                    || curr_range.execute == entry_exec
+                    || curr_range.execute != entry_exec
                     || curr_range.user != entry_user
-                    || (curr_range.phys.0 + curr_range.len != entry.address(level as u8).0
-                        && curr_range.phys.0 - 0x1000 != entry.address(level as u8).0)
+                    || phys_no_match
                 {
                     println!("{curr_range}");
                     current_range = None
@@ -67,6 +68,7 @@ fn print_range(
             if let Some(curr_range) = current_range.clone() {
                 let new_range = MapRange {
                     len: curr_range.len + (1 << (3 + level * 9)),
+                    #[cfg(feature = "log_physical_for_page_printing")]
                     phys: PhysAddr(curr_range.phys.0.min(entry.address(level as u8).0)),
                     ..curr_range
                 };
@@ -75,6 +77,7 @@ fn print_range(
                 let new_range = MapRange {
                     virt: self_virt_addr,
                     len: 1 << (3 + level * 9),
+                    #[cfg(feature = "log_physical_for_page_printing")]
                     phys: entry.address(level as u8),
                     pat: entry.caching_strategy(level as u8),
                     write: entry.writeable() && perm_write,
@@ -104,6 +107,7 @@ fn print_range(
 #[derive(Debug, Clone)]
 struct MapRange {
     pub virt: VirtAddr,
+    #[cfg(feature = "log_physical_for_page_printing")]
     pub phys: PhysAddr,
     pub len: u64,
     pub pat: MemoryCachingStrategy,
@@ -140,10 +144,18 @@ impl Display for MapRange {
         } else {
             self.virt.0 + self.len
         };
-        write!(
+        #[cfg(feature = "log_physical_for_page_printing")]
+        let res = write!(
             f,
             "Range: virt: {:016x}, end: {:016x}, phys start: {:016x}, pat: {:?}, rwx: {:?}",
             addr_start, addr_end, self.phys.0, self.pat, rwxu
-        )
+        );
+        #[cfg(not(feature = "log_physical_for_page_printing"))]
+        let res = write!(
+            f,
+            "Range: virt: {:016x}, end: {:016x}, pat: {:?}, rwx: {:?}",
+            addr_start, addr_end, self.pat, rwxu
+        );
+        res
     }
 }

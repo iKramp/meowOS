@@ -24,7 +24,9 @@ name = "kernel"
 path = "src/main.rs"
 
 [features]
+default = ["log_physical_for_page_printing"]
 run_tests = []
+log_physical_for_page_printing = []
 
 [dependencies]
 kernel_test = { path = "../kernel_test"}

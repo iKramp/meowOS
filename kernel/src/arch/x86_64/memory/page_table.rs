@@ -3,8 +3,9 @@ use std::{println, vec::Vec};
 
 use super::{flush_tlb, page_table_entry::PageTableEntry};
 use crate::{
-    arch::memory::{PAGE_LEVEL_BITS, PAGE_SIZE_BITS},
-    memory::{VirtualMemoryRangePermissions, addresses::*, physical_allocator},
+    arch::memory::{PAGE_SIZE_BITS, PAGING_LEVELS},
+    memory::{addresses::*, physical_allocator},
+    proc::namespaces::memory_namespace::VirtualMemoryRangePermissions,
 };
 
 #[repr(C)]
@@ -257,12 +258,14 @@ impl PageTable {
 
             if table_level == 1 {
                 if entry.present() {
+                    entry.set_writeable(permissions.write());
+                    entry.set_executable(permissions.execute());
                     continue;
                 }
                 let entry_phys = physical_allocator::allocate();
                 *entry = PageTableEntry::new(entry_phys.0, true, table_level);
                 entry.set_writeable(permissions.write());
-                entry.set_no_execute(!permissions.execute());
+                entry.set_executable(permissions.execute());
                 core::mem::forget(entry_phys); //don't deallocate the frame
                 println!("allocated userspace page: {:X?}", entry);
                 continue;
@@ -393,6 +396,35 @@ impl PageTable {
             );
             lower_table.set_prot(start_addr..end_addr, permissions, table_level - 1, lower_table_addr);
         }
+    }
+
+    pub fn get_prot(mut self: &Self, addr: VirtAddr, level: u8) -> Option<VirtualMemoryRangePermissions> {
+        let mut w = true;
+        let mut x = true;
+        let mut current_node_virt = VirtAddr(0);
+        let mut current_node_level = PAGING_LEVELS;
+        for _ in (1..=PAGING_LEVELS).rev() {
+            let addr_diff = addr - current_node_virt;
+            let index = (addr_diff.0 >> (12 + 9 * (current_node_level - 1))) & 0x1FF;
+            let entry = &self.entries[index as usize];
+
+            if !entry.present() {
+                return None;
+            }
+
+            w &= entry.writeable();
+            x &= entry.executable();
+
+            if current_node_level == level || entry.huge_page(current_node_level) {
+                return Some(*VirtualMemoryRangePermissions(0).set_write(w).set_execute(x));
+            }
+
+            current_node_virt += VirtAddr(index << (12 + 9 * (current_node_level - 1)));
+            current_node_level -= 1;
+            let lower_table_phys = entry.address(current_node_level);
+            self = unsafe { get_at_addr::<PageTable, _>(lower_table_phys) };
+        }
+        None
     }
 
     pub fn get_page_table_entry(

@@ -118,6 +118,7 @@ fn get_default_action(signal: SignalType) -> DefaultAction {
         SignalType::PowerFailure => DefaultAction::Terminate,
         SignalType::BadSystemCall => DefaultAction::DumpCore,
         SignalType::ReceivedNamespace => DefaultAction::Ignore,
+        SignalType::UserWithData => DefaultAction::Ignore,
     }
 }
 
